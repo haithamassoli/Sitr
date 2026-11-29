@@ -14,6 +14,8 @@ let loaded = false; // until settings arrive, images stay under the startup blur
 const active = () => loaded && siteEnabled(settings, host) && settings.images;
 
 const sheet = globalThis.__sitrImageSheet;
+const token = globalThis.__sitrImageToken;
+const OK = "data-sitr-ok";
 const cache = new Map(); // url -> categories[] | null (could not be read); insertion order = age
 const state = new WeakMap(); // img -> { url, cats } of the verdict now applied
 const near = new Set(); // images in or near the viewport
@@ -27,7 +29,9 @@ function render() {
     sheet.textContent = "";
     return;
   }
-  sheet.textContent = `img:not([data-sitr-ok]){filter:${imageFilter(settings)}!important}`;
+  // Blur grows with the rendered size (--sitr-b, set per image): a fixed radius leaves a big face recognisable.
+  const f = settings.style === "blur" ? `blur(var(--sitr-b,${imageFilter(settings).slice(5, -1)}))` : imageFilter(settings);
+  sheet.textContent = `img:not([${OK}="${token}"]){filter:${f}!important}`;
   if (settings.style !== "blur") svgFilters();
 }
 
@@ -47,11 +51,17 @@ function svgFilters() {
   if (svg.innerHTML !== markup) svg.innerHTML = markup;
 }
 
+// Shown only by our own verdict for the picture it displays now.
+function shown(img) {
+  const st = state.get(img);
+  return !!st && st.url === urlOf(img) && !(st.cats === null ? settings.failClosed : st.cats.some((c) => shouldHide(c, settings)));
+}
+
 function apply(img, url, cats) {
   state.set(img, { url, cats });
   const hide = cats === null ? settings.failClosed : cats.some((c) => shouldHide(c, settings));
-  if (hide) img.removeAttribute("data-sitr-ok");
-  else img.setAttribute("data-sitr-ok", "");
+  if (hide) img.removeAttribute(OK);
+  else img.setAttribute(OK, token);
 }
 
 // ---- per image ----
@@ -62,7 +72,7 @@ function consider(img) {
   const url = urlOf(img);
   if (!url) return;
   if (state.get(img)?.url === url) return;
-  img.removeAttribute("data-sitr-ok"); // a new picture in a known element: covered until its own verdict
+  img.removeAttribute(OK); // a new picture in a known element: covered until its own verdict
   if (Math.min(img.naturalWidth, img.naturalHeight) < IMAGE_MIN_SIDE) return apply(img, url, []);
   if (cache.has(url)) return apply(img, url, cache.get(url));
   if (!near.has(img)) return; // analysed when it scrolls close (the IntersectionObserver comes back)
@@ -84,7 +94,7 @@ function pump() {
     const imgs = waiting.get(next);
     waiting.delete(next);
     inFlight++;
-    analyse(next, imgs).then((cats) => {
+    analyse(next, imgs).catch(() => null).then((cats) => {
       inFlight--;
       // Unreadable stays covered (with "cover when unsure") until the element's src changes or settings change.
       if (cats && next.length < 4096) cache.set(next, cats);
@@ -116,9 +126,10 @@ async function ask(url) {
 async function analyse(url, imgs) {
   const img = () => [...imgs].find((i) => i.isConnected && urlOf(i) === url);
   const own = () => { const i = img(); return i ? encode(i) : null; };
-  let data = readable(url, img()) ? own() : null;
+  const huge = url.length > 2e6; // a huge data: URL is re-encoded smaller from the page instead
+  let data = huge || readable(url, img()) ? own() : null;
   let r = data ? await ask(data) : null;
-  if (!r) {
+  if (!r && !huge) {
     r = await ask(url);
     const i = img();
     if (r?.size && i && Math.abs(r.size[0] / r.size[1] - i.naturalWidth / i.naturalHeight) > 0.02) r = { error: "different picture" };
@@ -149,8 +160,12 @@ function encode(img) {
 // ---- discovery ----
 const io = new IntersectionObserver((entries) => {
   for (const e of entries) {
-    if (e.isIntersecting) near.add(e.target);
-    else near.delete(e.target);
+    if (e.isIntersecting) {
+      near.add(e.target);
+      const side = Math.min(e.boundingClientRect.width, e.boundingClientRect.height);
+      const r = Math.round((4 + settings.intensity * 0.4) * Math.max(1, side / 200));
+      e.target.style.setProperty("--sitr-b", `${r}px`);
+    } else near.delete(e.target);
     if (e.isIntersecting) consider(e.target);
   }
   pump();
@@ -160,7 +175,7 @@ const seen = new WeakSet();
 function watch(img) {
   if (seen.has(img)) return;
   seen.add(img);
-  img.removeAttribute("data-sitr-ok"); // a clone of a shown image brings the mark with it, not the verdict
+  if (!shown(img)) img.removeAttribute(OK); // a clone of a shown image brings the mark with it, not the verdict
   io.observe(img);
   consider(img);
 }
@@ -170,7 +185,7 @@ function watch(img) {
 function invalidate(img) {
   if (!img) return;
   state.delete(img);
-  img.removeAttribute("data-sitr-ok");
+  img.removeAttribute(OK);
   consider(img);
 }
 const pictureImg = (el) => (el.tagName === "SOURCE" && el.parentElement?.tagName === "PICTURE" ? el.parentElement.querySelector("img") : null);
@@ -184,10 +199,19 @@ function watchTree(node) {
 
 new MutationObserver((records) => {
   for (const r of records) {
-    if (r.type === "attributes") invalidate(r.target.tagName === "IMG" ? r.target : pictureImg(r.target));
-    else for (const n of r.addedNodes) watchTree(n);
+    if (r.type === "attributes") {
+      if (r.attributeName !== OK) invalidate(r.target.tagName === "IMG" ? r.target : pictureImg(r.target));
+      else if (r.target.tagName === "IMG" && r.target.getAttribute(OK) === token && !shown(r.target)) r.target.removeAttribute(OK); // forged mark
+    } else {
+      for (const n of r.addedNodes) watchTree(n);
+      for (const n of r.removedNodes) if (n.nodeType === 1) for (const img of n.tagName === "IMG" ? [n] : n.getElementsByTagName("img")) {
+        io.unobserve(img);
+        near.delete(img);
+        seen.delete(img); // watched again if it comes back
+      }
+    }
   }
-}).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset", "sizes", "media", "type"] });
+}).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset", "sizes", "media", "type", OK] });
 // load does not bubble; capture sees every image (lazy loads, infinite scroll, srcset switches).
 document.addEventListener("load", (e) => { if (e.target.tagName === "IMG") consider(e.target); }, true);
 

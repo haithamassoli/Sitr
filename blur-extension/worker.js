@@ -12,7 +12,7 @@ ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, Math.max(1, (na
 ort.env.wasm.proxy = false;
 ort.env.wasm.wasmPaths = new URL("./vendor/ort/", import.meta.url).href;
 
-const PERSON = { size: 416, threshold: 0.3, imageThreshold: 0.4, nms: 0.45 };
+const PERSON = { size: 416, threshold: 0.3, nms: 0.45 };
 const FACE = { size: 640, threshold: 0.7, nms: 0.3 };
 // Gender of a face crop: logits [woman, man]. MobileNetV3-Large at 128 px, distilled from the Mac app's ViT on FairFace
 // (Models/browser/), normalisation in the graph, so it takes 0-255 RGB. `map` scales a channel value to the input.
@@ -26,10 +26,11 @@ const session = (name) =>
   }));
 
 const canvases = {};
-function pixels(bitmap, size, sx = 0, sy = 0, sw = bitmap.width, sh = bitmap.height, letterbox = true, fill = "#727272", flip = false) {
+// `shrink` < 1 draws the letterboxed image smaller inside the square (a face filling the frame becomes detectable).
+function pixels(bitmap, size, sx = 0, sy = 0, sw = bitmap.width, sh = bitmap.height, letterbox = true, fill = "#727272", flip = false, shrink = 1) {
   const c = (canvases[size] ??= new OffscreenCanvas(size, size));
   const ctx = c.getContext("2d", { willReadFrequently: true });
-  const r = letterbox ? letterboxScale(sw, sh, size) : null;
+  const r = letterbox ? letterboxScale(sw, sh, size) * shrink : null;
   ctx.setTransform(flip ? -1 : 1, 0, 0, 1, flip ? size : 0, 0);
   ctx.imageSmoothingQuality = "high";
   ctx.fillStyle = fill;
@@ -49,17 +50,17 @@ function tensor(rgba, size, order, map) {
 const BGR = [2, 1, 0], RGB = [0, 1, 2];
 const toUnit = (b, w, h) => [b[0] / w, b[1] / h, b[2] / w, b[3] / h];
 
-async function persons(bitmap, threshold = PERSON.threshold) {
+async function persons(bitmap, threshold = PERSON.threshold, shrink = 1) {
   const s = await session("yolox_nano");
-  const { data, r } = pixels(bitmap, PERSON.size, 0, 0, bitmap.width, bitmap.height, true, "#727272");
+  const { data, r } = pixels(bitmap, PERSON.size, 0, 0, bitmap.width, bitmap.height, true, "#727272", false, shrink);
   const out = await s.run({ [s.inputNames[0]]: tensor(data, PERSON.size, BGR, (v) => v) });
   const dets = nms(decodeYolox(out[s.outputNames[0]].data, PERSON.size, threshold), PERSON.nms);
   return dets.map((d) => ({ box: toUnit(d.box.map((v) => v / r), bitmap.width, bitmap.height), score: d.score }));
 }
 
-async function faces(bitmap) {
+async function faces(bitmap, shrink = 1) {
   const s = await session("yunet");
-  const { data, r } = pixels(bitmap, FACE.size, 0, 0, bitmap.width, bitmap.height, true, "#000000");
+  const { data, r } = pixels(bitmap, FACE.size, 0, 0, bitmap.width, bitmap.height, true, "#000000", false, shrink);
   const out = await s.run({ [s.inputNames[0]]: tensor(data, FACE.size, BGR, (v) => v) });
   const heads = Object.fromEntries(s.outputNames.map((k) => [k, out[k].data]));
   const dets = nms(decodeYunet(heads, FACE.size, FACE.threshold), FACE.nms);
@@ -93,8 +94,11 @@ async function faceCategory(bitmap, box) {
 const MAX_FACES = 12;
 async function image(bitmap) {
   const W = bitmap.width, H = bitmap.height;
-  const p = (await persons(bitmap, PERSON.imageThreshold)).map((d) => d.box.map((v, i) => v * (i % 2 ? H : W)));
-  const f = await faces(bitmap);
+  let p = await persons(bitmap), fs = await faces(bitmap);
+  // Nobody found: a face filling the whole frame is too big for both detectors. Look again at half size.
+  if (!p.length && !fs.length) [p, fs] = [await persons(bitmap, PERSON.threshold, 0.5), await faces(bitmap, 0.5)];
+  p = p.map((d) => d.box.map((v, i) => v * (i % 2 ? H : W)));
+  const f = fs.sort((a, b) => b.box[2] * b.box[3] - a.box[2] * a.box[3]); // the largest are classified
   const out = [];
   for (const [i, d] of f.entries()) {
     const box = d.box.map((v, k) => v * (k % 2 ? H : W));

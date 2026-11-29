@@ -12,7 +12,7 @@ engine's copy after two idle minutes. Nothing is written to disk and nothing is 
 
 **Network.** When the page's own copy of an image can't be read (most images from other sites), the extension
 downloads that image address again itself. These are addresses the page you are viewing already loads. The request
-carries no cookies and no referrer, bypasses the browser's disk cache, and is never sent to local-network or private
+carries no cookies and no referrer (the image host sees the extension's ID as the request origin), bypasses the browser's disk cache, and is never sent to local-network or private
 addresses; the image is analysed and discarded in memory. This is why the extension asks for access to all `http` and
 `https` sites. It makes no other network requests, and its models and runtime ship inside the extension package.
 

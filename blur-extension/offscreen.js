@@ -80,12 +80,13 @@ async function analyse(url) {
   if (u.protocol !== "data:" && !isPublicHost(new URL(res.url).hostname)) return { error: "private host" }; // redirected inward
   if (!res.ok) return { error: `http ${res.status}` };
   const blob = await body(res);
-  const r = /svg/.test(blob.type) ? await rasterise(blob).then((b) => run({ bitmap: b }, [b])) : await run({ blob });
+  const r = /^image\/svg\+xml/.test(blob.type) ? await rasterise(blob).then((b) => run({ bitmap: b }, [b])) : await run({ blob });
   return r.error ? { error: r.error } : { categories: r.categories, size: r.size };
 }
 
-chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
-  if (msg?.type !== "sitr-image-run" || typeof msg.url !== "string") return;
+chrome.runtime.onMessage.addListener((msg, sender, reply) => {
+  // Only background.js routes requests here; content scripts (which have a tab) go through it.
+  if (msg?.type !== "sitr-image-run" || typeof msg.url !== "string" || sender.tab) return;
   lastUse = performance.now();
   open++;
   // data: URLs are one-off page encodings; caching them would only hold memory.
