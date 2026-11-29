@@ -7,7 +7,7 @@ const CACHE_MAX = 3000;
 const MAX_BYTES = 20e6;
 const JOB_MS = 20000; // a job running this long means a stuck worker: replace it
 const FETCH_MS = 15000;
-const MAX_QUEUE = 24; // jobs waiting for the worker, all tabs together; beyond this, tabs are asked to come back
+const MAX_QUEUE = 24; // requests being answered, all tabs together; beyond this, tabs are asked to come back
 const IDLE_MS = 120000;
 const cache = new Map(); // url -> Promise<{ categories, size } | { error }>
 let lastUse = performance.now();
@@ -85,8 +85,11 @@ async function analyse(url) {
     if (!isPublicHost(u.hostname)) return { error: "private host" };
   }
   // no-store: the copy is analysed in memory and never lands in the HTTP cache on disk. The deadline covers the body.
-  const res = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", signal: AbortSignal.timeout(FETCH_MS) });
-  if (u.protocol !== "data:" && !isPublicHost(new URL(res.url).hostname)) return { error: "private host" }; // redirected inward
+  // Redirects are refused, so a public URL can't bounce the request into the user's network (the page's own copy
+  // or "cover when unsure" takes over).
+  const res = await fetch(url, {
+    credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(FETCH_MS),
+  });
   if (!res.ok) return { error: `http ${res.status}` };
   const blob = await body(res);
   const r = /^image\/svg\+xml/.test(blob.type) ? await rasterise(blob).then((b) => run({ bitmap: b }, [b])) : await run({ blob });
@@ -97,7 +100,7 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   // Only background.js routes requests here; content scripts (which have a tab) go through it.
   if (msg?.type !== "sitr-image-run" || typeof msg.url !== "string" || sender.tab) return;
   lastUse = performance.now();
-  if (!cache.has(msg.url) && pending.size >= MAX_QUEUE) {
+  if (!cache.has(msg.url) && open >= MAX_QUEUE) {
     reply({ error: "busy", busy: true });
     return;
   }

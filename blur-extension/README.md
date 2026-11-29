@@ -48,8 +48,10 @@ images  content.js: <style> img:not([data-sitr-ok]) { filter: blur } at document
   25 % more context) and keeps a category only when all three agree. A person with no visible face, a face under 32 px,
   or a disagreement is Unknown. The whole image stays covered when anyone in it is hidden.
 - What is judged is what is on screen: when the page can read its own copy (same origin, `data:`, `blob:`, CORS) its
-  bytes are sent (every frame of an animation; a canvas copy is the fallback). Otherwise the engine fetches the URL without cookies or referrer (`cache: no-store`, 20 MB cap, never
-  to loopback/private/local hosts by name or IP; a redirect there is dropped after the fact). A fetched picture whose aspect ratio differs from the
+  drawn pixels are sent, plus the file's bytes when it is an animation (their categories are added, so they can only
+  cover more). Otherwise the engine fetches the URL without cookies or referrer (`cache: no-store`, 20 MB cap, never
+  to loopback/private/local hosts by name or IP; redirects are refused, so such an image falls back to "cover when
+  unsure"). A fetched picture whose aspect ratio differs from the
   displayed one (a sign-in wall, a placeholder) does not count. Unreadable images stay covered ("cover when unsure").
 - SVGs are rasterised in the offscreen document; animations (GIF, animated WebP/PNG/AVIF) are judged on four frames
   spread over them. Images under 48 px on the short side (icons, sprites) are never covered.

@@ -292,6 +292,6 @@ export function isPublicHost(hostname) {
     return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168));
   }
-  if (h.includes(":")) return !(h === "::" || h === "::1" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:"));
+  if (h.includes(":")) return !(h === "::" || h === "::1" || /^f[cd]/.test(h) || /^fe[89a-f]/.test(h) || h.startsWith("::ffff:"));
   return true;
 }

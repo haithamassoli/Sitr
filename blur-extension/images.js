@@ -20,6 +20,7 @@ const cache = new Map(); // url -> categories[] | null (could not be read); inse
 const state = new WeakMap(); // img -> { url, cats } of the verdict now applied
 const near = new Set(); // images in or near the viewport
 const waiting = new Map(); // url -> Set<img> not yet sent
+const retryAt = new Map(); // url -> time before which a busy engine should not be asked again
 let inFlight = 0;
 
 // ---- cover ----
@@ -57,8 +58,8 @@ function shown(img) {
   return !!st && st.url === urlOf(img) && !(st.cats === null ? settings.failClosed : st.cats.some((c) => shouldHide(c, settings)));
 }
 
-function apply(img, url, cats) {
-  state.set(img, { url, cats });
+function apply(img, url, cats, icon = false) {
+  state.set(img, { url, cats, icon });
   const hide = cats === null ? settings.failClosed : cats.some((c) => shouldHide(c, settings));
   if (hide) img.removeAttribute(OK);
   else img.setAttribute(OK, token);
@@ -73,9 +74,11 @@ function consider(img) {
   if (!url) return;
   if (state.get(img)?.url === url) return;
   img.removeAttribute(OK); // a new picture in a known element: covered until its own verdict
-  // Icons: small both as decoded (naturalWidth is density-corrected for srcset 2x/3x) and as drawn.
+  // Icons: small both as decoded (naturalWidth is density-corrected for srcset 2x/3x) and as drawn. Not laid out yet
+  // (0 x 0): undecided until the ResizeObserver reports a size. An icon that grows is judged again (see `ro`).
   const r = img.getBoundingClientRect();
-  if (Math.max(Math.min(img.naturalWidth, img.naturalHeight), Math.min(r.width, r.height)) < IMAGE_MIN_SIDE) return apply(img, url, []);
+  const drawn = Math.min(r.width, r.height);
+  if (drawn > 0 && Math.max(Math.min(img.naturalWidth, img.naturalHeight), drawn) < IMAGE_MIN_SIDE) return apply(img, url, [], true);
   if (cache.has(url)) return apply(img, url, cache.get(url));
   if (!near.has(img)) return; // analysed when it scrolls close (the IntersectionObserver comes back)
   if (!waiting.has(url)) waiting.set(url, new Set());
@@ -90,7 +93,7 @@ function pump() {
     for (const [url, imgs] of waiting) {
       for (const img of imgs) if (!img.isConnected || urlOf(img) !== url) imgs.delete(img);
       if (!imgs.size) waiting.delete(url);
-      else if (!next && [...imgs].some((i) => near.has(i))) next = url;
+      else if (!next && !(retryAt.get(url) > performance.now()) && [...imgs].some((i) => near.has(i))) next = url;
     }
     if (!next) return;
     const imgs = waiting.get(next);
@@ -98,11 +101,16 @@ function pump() {
     inFlight++;
     analyse(next, imgs).catch(() => null).then((cats) => {
       inFlight--;
-      if (cats === undefined) { // the shared engine is full: back in line, try again shortly
-        waiting.set(next, imgs);
+      if (cats === undefined) { // the shared engine is full: this URL goes back in line for 2 s, the rest go on
+        const now = waiting.get(next);
+        if (now) for (const i of imgs) now.add(i);
+        else waiting.set(next, imgs);
+        retryAt.set(next, performance.now() + 2000);
         setTimeout(pump, 2000);
+        pump();
         return;
       }
+      retryAt.delete(next);
       // Unreadable stays covered (with "cover when unsure") until the element's src changes or settings change.
       if (cats && next.length < 4096) cache.set(next, cats);
       if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
@@ -127,18 +135,23 @@ async function ask(url) {
   return { error: "no answer" };
 }
 
-// What is on screen is what gets judged. When the page can read its own copy (same origin, data:, blob:, CORS), its
-// bytes are sent as a data: URL (every frame of an animation survives; a canvas copy would keep one). Otherwise the
-// engine fetches the URL without cookies; a signed-in page can be served a different picture than that anonymous fetch,
-// so a fetched picture whose shape differs from the displayed one does not count. Returns categories, null when
-// unreadable, undefined when the engine is busy.
+// What is on screen is what gets judged. When the page can read its own copy (same origin, data:, blob:, CORS), the
+// drawn element is sent; if the file is an animation, its bytes are judged too and the categories added (a second
+// request could return other bytes, but adding can only cover more). Otherwise the engine fetches the URL without
+// cookies; a signed-in page can be served a different picture than that anonymous fetch, so a fetched picture whose
+// shape differs from the displayed one does not count. Returns categories, null when unreadable, undefined when busy.
 async function analyse(url, imgs) {
   const img = () => [...imgs].find((i) => i.isConnected && urlOf(i) === url);
   const own = () => { const i = img(); return i ? encode(i) : null; };
   let r = null;
   if (readable(url, img())) {
-    const data = (await bytes(url, img())) ?? own();
+    const data = own();
     if (data) r = await ask(data);
+    const frames = Array.isArray(r?.categories) && (await bytes(url, img()));
+    if (frames) {
+      const more = await ask(frames);
+      r = Array.isArray(more?.categories) ? { categories: [...r.categories, ...more.categories] } : more?.busy ? more : null;
+    }
   }
   if (!r && !url.startsWith("data:")) {
     r = await ask(url);
@@ -151,16 +164,28 @@ async function analyse(url, imgs) {
   return Array.isArray(r?.categories) ? r.categories : null;
 }
 
-// The page's own copy of a readable image, as the browser has it (same request, usually its cache), as a data: URL.
+// The bytes of a readable image when they are an animation (GIF, animated WebP or PNG), as a data: URL; else null.
 const MAX_BYTES = 20e6;
+function isAnimation(b) {
+  const at = (i, s) => [...s].every((c, k) => b[i + k] === c.charCodeAt(0));
+  if (at(0, "GIF8")) return true;
+  if (at(0, "RIFF") && at(8, "WEBP")) return at(12, "VP8X") && (b[20] & 2) !== 0;
+  if (b[0] === 0x89 && at(1, "PNG")) { // an acTL chunk before the first IDAT
+    for (let i = 8; i + 8 <= b.length;) {
+      if (at(i + 4, "acTL")) return true;
+      if (at(i + 4, "IDAT")) return false;
+      i += 12 + ((b[i] << 24) | (b[i + 1] << 16) | (b[i + 2] << 8) | b[i + 3]) >>> 0;
+    }
+  }
+  return false;
+}
 async function bytes(url, img) {
   if (!img) return null;
-  if (url.startsWith("data:")) return url.length <= MAX_BYTES * 1.4 ? url : null;
   try {
     const credentials = img.crossOrigin === "anonymous" || img.crossOrigin === "" ? "same-origin" : "include";
     const res = await fetch(url, { credentials, cache: "force-cache" });
     const blob = res.ok ? await res.blob() : null;
-    if (!blob || blob.size > MAX_BYTES) return null;
+    if (!blob || blob.size > MAX_BYTES || !isAnimation(new Uint8Array(await blob.slice(0, 65536).arrayBuffer()))) return null;
     return await new Promise((resolve) => {
       const fr = new FileReader();
       fr.onload = () => resolve(fr.result);
@@ -206,7 +231,14 @@ function radius(img, rect) {
   const side = Math.min(rect.width, rect.height);
   img.style.setProperty("--sitr-b", `${Math.round((4 + settings.intensity * 0.4) * Math.max(1, side / 200))}px`);
 }
-const ro = new ResizeObserver((entries) => { for (const e of entries) radius(e.target, e.contentRect); });
+const ro = new ResizeObserver((entries) => {
+  for (const e of entries) {
+    radius(e.target, e.contentRect);
+    const st = state.get(e.target), side = Math.min(e.contentRect.width, e.contentRect.height);
+    if (st?.icon && side >= IMAGE_MIN_SIDE) invalidate(e.target); // an "icon" drawn large: judge it
+    else if (!st && side > 0) consider(e.target); // laid out for the first time
+  }
+});
 
 const seen = new WeakSet();
 function watch(img) {

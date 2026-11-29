@@ -200,7 +200,7 @@ test("imageFilter follows the cover style", () => {
 test("isPublicHost keeps the engine off loopback, private and local hosts", () => {
   for (const h of ["i.ytimg.com", "upload.wikimedia.org", "8.8.8.8", "[2606:4700::1111]", "172.32.0.1"]) assert.equal(isPublicHost(h), true, h);
   for (const h of ["localhost", "a.localhost", "printer.local", "router", "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1",
-    "169.254.169.254", "100.64.0.1", "0.0.0.0", "[::1]", "[fd00::1]", "[fe80::1]", "[::ffff:127.0.0.1]", "metadata.google.internal"]) {
+    "169.254.169.254", "100.64.0.1", "0.0.0.0", "[::1]", "[fd00::1]", "[fe80::1]", "[fec0::1]", "[::ffff:127.0.0.1]", "metadata.google.internal"]) {
     assert.equal(isPublicHost(h), false, h);
   }
 });
