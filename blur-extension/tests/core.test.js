@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULTS, normalizeSettings, siteEnabled, shouldHide, categoryFrom, iou, nms, decodeYolox, decodeYunet, faceCrop,
-  fitRect, intersect, pad, Tracker, frameDiff, CUT_DIFF, imageCategories, imageFilter,
+  fitRect, intersect, pad, Tracker, frameDiff, CUT_DIFF, imageCategories, imageFilter, isPublicHost,
 } from "../lib/core.js";
 
 const near = (a, b, eps = 1e-6) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < eps, `${a} vs ${b}`));
@@ -195,4 +195,12 @@ test("imageFilter follows the cover style", () => {
   assert.equal(imageFilter({ style: "blur", intensity: 60 }), "blur(28px)");
   assert.equal(imageFilter({ style: "solid", intensity: 60 }), "url(#sitr-blur-solid)");
   assert.equal(imageFilter({ style: "pixelate", intensity: 60 }), "url(#sitr-blur-pixels)");
+});
+
+test("isPublicHost keeps the engine off loopback, private and local hosts", () => {
+  for (const h of ["i.ytimg.com", "upload.wikimedia.org", "8.8.8.8", "[2606:4700::1111]", "172.32.0.1"]) assert.equal(isPublicHost(h), true, h);
+  for (const h of ["localhost", "a.localhost", "printer.local", "router", "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1",
+    "169.254.169.254", "100.64.0.1", "0.0.0.0", "[::1]", "[fd00::1]", "[fe80::1]", "[::ffff:127.0.0.1]", "metadata.google.internal"]) {
+    assert.equal(isPublicHost(h), false, h);
+  }
 });

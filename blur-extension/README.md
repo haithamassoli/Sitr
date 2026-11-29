@@ -47,9 +47,14 @@ images  content.js: <style> img:not([data-sitr-ok]) { filter: blur } at document
 - Images get one look instead of many frames, so each face is classified three times (as cropped, mirrored, and with
   25 % more context) and keeps a category only when all three agree. A person with no visible face, a face under 32 px,
   or a disagreement is Unknown. The whole image stays covered when anyone in it is hidden.
-- Images under 48 px on the short side (icons, sprites) are never covered. `blob:` images and images the engine can't
-  fetch are re-encoded in the page when the page's copy is readable; otherwise they stay covered ("cover when
-  unsure"). Verdicts are cached per URL (2,000 per page, 3,000 in the engine) in memory only.
+- What is judged is what is on screen: when the page can read its own copy (same origin, `data:`, `blob:`, CORS) those
+  pixels are sent. Otherwise the engine fetches the URL without cookies or referrer (`cache: no-store`, 20 MB cap, never
+  to loopback/private/local hosts, also after redirects). A fetched picture whose aspect ratio differs from the
+  displayed one (a sign-in wall, a placeholder) does not count. Unreadable images stay covered ("cover when unsure").
+- SVGs are rasterised in the offscreen document; animations (GIF, animated WebP/PNG/AVIF) are judged on four frames
+  spread over them. Images under 48 px on the short side (icons, sprites) are never covered.
+- Verdicts are cached per URL (2,000 per page, 3,000 in the engine) in memory only. A cloned, re-pointed or
+  `<picture>`-switched image is covered again until its own verdict.
 - The offscreen document has COOP/COEP from the manifest, so `crossOriginIsolated` is true and ORT runs 4 WASM threads.
   The video engine stays an iframe in the page (a page-embedded frame can't be isolated) on 1 thread.
 
@@ -103,8 +108,10 @@ never write it, so pages can't learn who was classified as what.
 
 - Not covered: people the detector misses (small or far away, heavy occlusion), CSS background images, images inside
   shadow roots, SVG `<image>`, `<canvas>` players, and videos in a native `<video>` fullscreen (site players such as
-  YouTube's are fine). Animated GIFs are judged on their first frame.
+  YouTube's are fine). Animations are sampled (four frames), not watched.
 - Images are covered whole, not per person; the shape option applies to videos.
+- A page can defeat the image cover (an inline `filter: none !important`, removing the sheet), as it can remove the
+  video overlay. A public host name that resolves to a private address passes the private-host check.
 - Women/men accuracy: see the table above; lower on children (81–90 %), profiles and blurry frames.
 - Each analysed image URL is downloaded a second time (the extension's requests don't share the page's cache entry).
   Images that need cookies stay covered unless the page's own copy is readable (same-origin or CORS).

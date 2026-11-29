@@ -1,15 +1,25 @@
 // Offscreen document (one per browser, created by background.js): analyses still images for every tab. It is
 // cross-origin isolated (COOP/COEP in the manifest), so ONNX Runtime runs multithreaded here. Images are fetched
 // from the extension origin without cookies, so cross-origin pictures are readable; only categories leave.
+import { isPublicHost } from "./lib/core.js";
+
 const CACHE_MAX = 3000;
-const MAX_BYTES = 25e6;
+const MAX_BYTES = 20e6;
+const JOB_MS = 20000; // a job this slow means a stuck worker: replace it
 const IDLE_MS = 120000;
-const cache = new Map(); // url -> Promise<{ categories } | { error }>
+const cache = new Map(); // url -> Promise<{ categories, size } | { error }>
 let lastUse = performance.now();
+let open = 0; // requests being answered (fetch + inference)
 
 let worker = null;
 const pending = new Map(); // job id -> resolve
 let nextJob = 1;
+function resetWorker(error) {
+  worker?.terminate();
+  worker = null;
+  for (const r of pending.values()) r({ error });
+  pending.clear();
+}
 function getWorker() {
   if (worker) return worker;
   worker = new Worker("worker.js?role=image", { type: "module" });
@@ -17,37 +27,67 @@ function getWorker() {
     pending.get(data.job)?.(data);
     pending.delete(data.job);
   };
-  worker.onerror = (e) => {
-    worker.terminate();
-    worker = null;
-    for (const r of pending.values()) r({ error: e.message || "worker failed" });
-    pending.clear();
-  };
+  worker.onerror = (e) => resetWorker(e.message || "worker failed");
   return worker;
 }
-const run = (blob) => new Promise((resolve) => {
+const run = (data, transfer = []) => new Promise((resolve) => {
   const job = nextJob++;
-  pending.set(job, resolve);
-  getWorker().postMessage({ type: "image", job, blob });
+  const timer = setTimeout(() => resetWorker("timeout"), JOB_MS);
+  pending.set(job, (r) => { clearTimeout(timer); resolve(r); });
+  getWorker().postMessage({ type: "image", job, ...data }, transfer);
 });
+
+// The body, read up to MAX_BYTES: Content-Length can be missing or wrong.
+async function body(res) {
+  const reader = res.body.getReader();
+  const parts = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > MAX_BYTES) {
+      reader.cancel();
+      throw new Error("too big");
+    }
+    parts.push(value);
+  }
+  return new Blob(parts, { type: res.headers.get("content-type") || "" });
+}
+
+// SVG can't be decoded in a worker: rasterise it here (it may be an illustration of a person, not only an icon).
+async function rasterise(blob) {
+  const url = URL.createObjectURL(blob);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    const w = img.naturalWidth || 300, h = img.naturalHeight || 150, k = Math.min(1, 1024 / Math.max(w, h));
+    return await createImageBitmap(img, { resizeWidth: Math.round(w * k), resizeHeight: Math.round(h * k) });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
 
 async function analyse(url) {
   const u = new URL(url);
-  if (!["http:", "https:", "data:"].includes(u.protocol)) return { error: "scheme" };
-  const res = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer" });
+  if (u.protocol !== "data:") {
+    if (!["http:", "https:"].includes(u.protocol)) return { error: "scheme" };
+    if (!isPublicHost(u.hostname)) return { error: "private host" };
+  }
+  // no-store: the copy is analysed in memory and never lands in the HTTP cache on disk.
+  const res = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+  if (u.protocol !== "data:" && !isPublicHost(new URL(res.url).hostname)) return { error: "private host" }; // redirected inward
   if (!res.ok) return { error: `http ${res.status}` };
-  const type = res.headers.get("content-type") || "";
-  if (/svg/.test(type)) return { categories: [] }; // vector art: logos and icons, not decodable in a worker
-  if (Number(res.headers.get("content-length")) > MAX_BYTES) return { error: "too big" };
-  const blob = await res.blob();
-  if (blob.size > MAX_BYTES) return { error: "too big" };
-  const r = await run(blob);
-  return r.error ? { error: r.error } : { categories: r.categories };
+  const blob = await body(res);
+  const r = /svg/.test(blob.type) ? await rasterise(blob).then((b) => run({ bitmap: b }, [b])) : await run({ blob });
+  return r.error ? { error: r.error } : { categories: r.categories, size: r.size };
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg?.type !== "sitr-image-run" || typeof msg.url !== "string") return;
   lastUse = performance.now();
+  open++;
   // data: URLs are one-off page encodings; caching them would only hold memory.
   let p = cache.get(msg.url);
   if (!p) {
@@ -58,11 +98,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
       p.then((r) => { if (r.error) cache.delete(msg.url); }); // a failed fetch may work next time
     }
   }
-  p.then(reply);
+  p.then((r) => {
+    open--;
+    lastUse = performance.now();
+    reply(r);
+  });
   return true;
 });
 
-// Free the models (~100 MB) when no tab has asked for a while; background.js recreates the document on demand.
+// Free the models when no tab has asked for a while; background.js recreates the document on demand.
 setInterval(() => {
-  if (performance.now() - lastUse > IDLE_MS && !pending.size) chrome.runtime.sendMessage({ type: "sitr-offscreen-idle" });
+  if (!open && performance.now() - lastUse > IDLE_MS) chrome.runtime.sendMessage({ type: "sitr-offscreen-idle" });
 }, 30000);

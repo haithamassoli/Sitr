@@ -12,6 +12,7 @@ chrome.commands.onCommand.addListener(async (command) => {
 
 let creating = null;
 async function offscreen() {
+  if (creating) return creating; // hasDocument() is already true while a document is still loading
   if (await chrome.offscreen.hasDocument()) return;
   creating ??= chrome.offscreen.createDocument({
     url: "offscreen.html",
@@ -33,6 +34,6 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   offscreen()
     .then(run)
     .catch(() => new Promise((r) => setTimeout(r, 500)).then(offscreen).then(run))
-    .then(reply, (err) => reply({ error: String(err?.message || err) }));
+    .then(reply, (err) => reply({ error: String(err?.message || err), transport: true })); // the content script retries
   return true;
 });

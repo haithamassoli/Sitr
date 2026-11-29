@@ -280,3 +280,18 @@ export function imageFilter(s) {
   if (s.style === "pixelate") return "url(#sitr-blur-pixels)";
   return `blur(${Math.round(4 + s.intensity * 0.4)}px)`;
 }
+
+// Hosts the image engine may fetch: not loopback, private, link-local or local names. A page chooses image URLs, and
+// the engine's fetch runs with the extension's privileges, so it must not reach the user's network for the page.
+export function isPublicHost(hostname) {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h || h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal") || !h.includes(".") && !h.includes(":")) return false;
+  const v4 = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (v4) {
+    const [a, b] = [+v4[1], +v4[2]];
+    return !(a === 0 || a === 10 || a === 127 || a >= 224 || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168));
+  }
+  if (h.includes(":")) return !(h === "::" || h === "::1" || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith("::ffff:"));
+  return true;
+}

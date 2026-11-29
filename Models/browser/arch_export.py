@@ -27,6 +27,7 @@ def quantize(path, calib, size):
 CANDIDATES = [("mobilenetv3_large_100", 160), ("mobilenetv3_large_100", 128), ("mobilenetv3_small_100", 128),
               ("efficientnet_b0", 160), ("convnext_atto", 160), ("edgenext_xx_small", 160), ("repvit_m0_9", 160),
               ("resnet18", 160), ("mobilevitv2_050", 160)]
+os.makedirs(OUT, exist_ok=True)
 for arch, size in CANDIDATES:
     path = os.path.join(OUT, f"{arch}_{size}.onnx")
     if os.path.exists(path):

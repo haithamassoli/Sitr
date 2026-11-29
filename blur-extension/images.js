@@ -65,13 +65,14 @@ function consider(img) {
   img.removeAttribute("data-sitr-ok"); // a new picture in a known element: covered until its own verdict
   if (Math.min(img.naturalWidth, img.naturalHeight) < IMAGE_MIN_SIDE) return apply(img, url, []);
   if (cache.has(url)) return apply(img, url, cache.get(url));
+  if (!near.has(img)) return; // analysed when it scrolls close (the IntersectionObserver comes back)
   if (!waiting.has(url)) waiting.set(url, new Set());
   waiting.get(url).add(img);
   pump();
 }
 
 function pump() {
-  while (inFlight < MAX_IN_FLIGHT) {
+  while (active() && inFlight < MAX_IN_FLIGHT) {
     // Images near the viewport first; the rest wait until they scroll close.
     let next = null;
     for (const [url, imgs] of waiting) {
@@ -86,7 +87,7 @@ function pump() {
     analyse(next, imgs).then((cats) => {
       inFlight--;
       // Unreadable stays covered (with "cover when unsure") until the element's src changes or settings change.
-      if (cats) cache.set(next, cats);
+      if (cats && next.length < 4096) cache.set(next, cats);
       if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
       for (const img of imgs) if (urlOf(img) === next) apply(img, next, cats);
       pump();
@@ -100,7 +101,7 @@ async function ask(url) {
   for (const wait of [1000, 3000, 0]) {
     try {
       const r = await chrome.runtime.sendMessage({ type: "sitr-image", url });
-      if (r) return r;
+      if (r && !r.transport) return r;
     } catch (err) {
       if (!wait) return { error: String(err) };
     }
@@ -109,16 +110,27 @@ async function ask(url) {
   return { error: "no answer" };
 }
 
-// The offscreen engine fetches the URL itself (no cookies), so cross-origin images are readable there. blob: URLs
-// and anything it can't fetch are re-encoded here when the page's own copy is readable (same-origin or CORS).
+// What is on screen is what gets judged. When the page can read its own copy (same origin, data:, blob:, CORS), those
+// pixels are sent. Otherwise the engine fetches the URL without cookies; a signed-in page can be served a different
+// picture than that anonymous fetch, so a fetched picture whose shape differs from the displayed one does not count.
 async function analyse(url, imgs) {
-  let r = url.startsWith("blob:") ? { error: "blob" } : await ask(url);
-  if (r?.error) {
-    const img = [...imgs].find((i) => i.isConnected);
-    const data = img && encode(img);
-    if (data) r = await ask(data);
+  const img = () => [...imgs].find((i) => i.isConnected && urlOf(i) === url);
+  const own = () => { const i = img(); return i ? encode(i) : null; };
+  let data = readable(url, img()) ? own() : null;
+  let r = data ? await ask(data) : null;
+  if (!r) {
+    r = await ask(url);
+    const i = img();
+    if (r?.size && i && Math.abs(r.size[0] / r.size[1] - i.naturalWidth / i.naturalHeight) > 0.02) r = { error: "different picture" };
+    if (r?.error && (data = own())) r = await ask(data);
   }
   return Array.isArray(r?.categories) ? r.categories : null;
+}
+
+function readable(url, img) {
+  if (!img) return false;
+  if (/^(data|blob):/.test(url) || img.crossOrigin != null) return true;
+  try { return new URL(url).origin === location.origin; } catch { return false; }
 }
 
 function encode(img) {
@@ -148,34 +160,43 @@ const seen = new WeakSet();
 function watch(img) {
   if (seen.has(img)) return;
   seen.add(img);
+  img.removeAttribute("data-sitr-ok"); // a clone of a shown image brings the mark with it, not the verdict
   io.observe(img);
   consider(img);
 }
 
+// A new src, srcset or sizes, or a changed <source> of a <picture>: cover now, before the new picture can paint; its
+// load event brings a verdict.
+function invalidate(img) {
+  if (!img) return;
+  state.delete(img);
+  img.removeAttribute("data-sitr-ok");
+  consider(img);
+}
+const pictureImg = (el) => (el.tagName === "SOURCE" && el.parentElement?.tagName === "PICTURE" ? el.parentElement.querySelector("img") : null);
+
 function watchTree(node) {
   if (node.nodeType !== 1) return;
   if (node.tagName === "IMG") watch(node);
+  else if (node.tagName === "SOURCE") invalidate(pictureImg(node));
   else for (const img of node.getElementsByTagName("img")) watch(img);
 }
 
 new MutationObserver((records) => {
   for (const r of records) {
-    if (r.type === "attributes") {
-      // A new src/srcset: cover now, before the new picture can paint; its load event brings a verdict.
-      if (r.target.tagName === "IMG") {
-        state.delete(r.target);
-        r.target.removeAttribute("data-sitr-ok");
-        consider(r.target);
-      }
-    } else for (const n of r.addedNodes) watchTree(n);
+    if (r.type === "attributes") invalidate(r.target.tagName === "IMG" ? r.target : pictureImg(r.target));
+    else for (const n of r.addedNodes) watchTree(n);
   }
-}).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset"] });
+}).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "srcset", "sizes", "media", "type"] });
 // load does not bubble; capture sees every image (lazy loads, infinite scroll, srcset switches).
 document.addEventListener("load", (e) => { if (e.target.tagName === "IMG") consider(e.target); }, true);
 
 function rescan() {
   render();
-  if (!active()) return;
+  if (!active()) {
+    waiting.clear();
+    return;
+  }
   for (const img of document.getElementsByTagName("img")) {
     const st = state.get(img);
     if (st && !st.cats) state.delete(img); // unreadable last time: try again

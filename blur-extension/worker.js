@@ -101,7 +101,29 @@ async function image(bitmap) {
     const small = Math.min(box[2], box[3]) < MIN_FACE_SIDE;
     out.push({ box, category: small || i >= MAX_FACES ? "unknown" : await faceCategory(bitmap, box) });
   }
-  return { categories: imageCategories(p, out), persons: p.length, faces: f.length };
+  return imageCategories(p, out);
+}
+
+// The frames to judge: one for a still image; for an animation (GIF, animated WebP/PNG/AVIF) up to four spread over
+// it, since a later frame can show someone the first does not.
+async function frames(blob) {
+  if (typeof ImageDecoder === "undefined" || !/gif|webp|png|avif/.test(blob.type) || !(await ImageDecoder.isTypeSupported(blob.type))) {
+    return [await createImageBitmap(blob)];
+  }
+  const dec = new ImageDecoder({ data: blob.stream(), type: blob.type });
+  try {
+    await dec.completed;
+    const n = dec.tracks.selectedTrack?.frameCount || 1;
+    const out = [];
+    for (const i of new Set([0, Math.floor(n / 3), Math.floor((2 * n) / 3), n - 1])) {
+      const { image: frame } = await dec.decode({ frameIndex: i });
+      out.push(await createImageBitmap(frame));
+      frame.close();
+    }
+    return out;
+  } finally {
+    dec.close();
+  }
 }
 
 // Scene cuts, per guard: compare a 32x32 thumbnail with the previous frame of the same playback generation.
@@ -126,10 +148,12 @@ async function pump() {
     try {
       if (msg.type === "image") {
         const t0 = performance.now();
-        const bitmap = await createImageBitmap(msg.blob);
-        const r = await image(bitmap);
-        bitmap.close();
-        self.postMessage({ job: msg.job, ...r, ms: performance.now() - t0 });
+        const bitmaps = msg.bitmap ? [msg.bitmap] : await frames(msg.blob);
+        const categories = [];
+        for (const b of bitmaps) categories.push(...(await image(b)));
+        const size = [bitmaps[0].width, bitmaps[0].height];
+        for (const b of bitmaps) b.close();
+        self.postMessage({ job: msg.job, categories, size, frames: bitmaps.length, ms: performance.now() - t0 });
         continue;
       }
       const bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(msg.pixels), msg.width, msg.height));

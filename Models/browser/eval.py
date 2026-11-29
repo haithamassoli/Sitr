@@ -27,9 +27,9 @@ def commons():
         f = faces(img, det)
         if len(f) != 1:
             continue
-        c, side = crop(img, f[0], 256)
-        if side < 32:
+        if min(f[0][2], f[0][3]) < 32:  # worker.js: a face under 32 px is Unknown without classifying
             continue
+        c, _ = crop(img, f[0], 256)
         b = f[0]
         wide, _ = crop(img, [b[0] - b[2] * 0.125, b[1] - b[3] * 0.125, b[2] * 1.25, b[3] * 1.25], 256)
         tags = e["persons"][0].get("tags") or ["general"]
