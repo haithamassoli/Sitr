@@ -2,5 +2,13 @@
 (() => {
   if (globalThis.__sitrBlurLoaded) return;
   globalThis.__sitrBlurLoaded = true;
-  import(chrome.runtime.getURL("blur.js")).catch((err) => console.error("[sitr-blur] failed to load", err));
+  // Images start blurred, synchronously at document_start, so nothing paints before a verdict. images.js rewrites this
+  // sheet from the settings (or empties it when off) and marks safe images data-sitr-ok.
+  const sheet = document.createElement("style");
+  sheet.textContent = "img:not([data-sitr-ok]){filter:blur(28px)!important}";
+  (document.head || document.documentElement).append(sheet);
+  globalThis.__sitrImageSheet = sheet;
+  for (const m of ["blur.js", "images.js"]) {
+    import(chrome.runtime.getURL(m)).catch((err) => console.error("[sitr-blur] failed to load", m, err));
+  }
 })();

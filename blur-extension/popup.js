@@ -22,6 +22,7 @@ function render() {
   $("padding").value = s.padding;
   $("paddingValue").textContent = `${s.padding}%`;
   $("failClosed").checked = s.failClosed;
+  $("images").checked = s.images;
 }
 
 async function save(patch) {
@@ -71,4 +72,5 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("padding").addEventListener("input", (e) => { $("paddingValue").textContent = `${e.target.value}%`; });
   $("padding").addEventListener("change", (e) => save({ padding: Number(e.target.value) }));
   $("failClosed").addEventListener("change", (e) => save({ failClosed: e.target.checked }));
+  $("images").addEventListener("change", (e) => save({ images: e.target.checked }));
 });

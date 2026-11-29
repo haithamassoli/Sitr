@@ -42,7 +42,6 @@ get https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yol
 # Face detector: YuNet 2023mar (OpenCV Zoo, MIT).
 get https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx \
   8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4 models/yunet.onnx
-# Gender: dima806/fairface_gender_image_detection ViT-B/16 (Apache-2.0, FairFace CC BY 4.0), the Mac app's model, int8 ONNX.
-get https://huggingface.co/onnx-community/fairface_gender_image_detection-ONNX/resolve/8e2913896361751b45f598ab1bcd914541a51ee2/onnx/model_int8.onnx \
-  bffd871d6e8ce462f201f252ab3558ee3ea6d8340e228978ea6ecb7ee7fe9424 models/gender.onnx
+# Gender: models/classifier.onnx is trained in this repo (Models/browser/) and committed, not downloaded.
+[ "$(shasum -a 256 models/classifier.onnx | cut -d' ' -f1)" = 21c89af20e082043d2b11ae9e02d6dc24e0fdf585bd084a21f55de3857da271f ] || { echo "models/classifier.onnx does not match its checksum" >&2; exit 1; }
 echo "assets ready"

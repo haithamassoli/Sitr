@@ -1,17 +1,22 @@
-// Inference worker, started twice by engine.js: ?role=detect (YOLOX-Nano persons + YuNet faces) and ?role=classify
-// (FairFace ViT on face crops). ONNX Runtime Web, WASM SIMD, one thread, CPU only. Frames arrive as RGBA buffers and
-// never leave memory.
+// Inference worker. engine.js starts ?role=detect (YOLOX-Nano persons + YuNet faces) and ?role=classify (gender of
+// face crops) for videos; offscreen.js starts ?role=image, which runs all three on a still image. ONNX Runtime Web,
+// WASM SIMD, CPU only. Pixels never leave memory.
 import * as ort from "./vendor/ort/ort.wasm.min.mjs";
-import { CUT_DIFF, decodeYolox, decodeYunet, frameDiff, letterboxScale, nms } from "./lib/core.js";
+import {
+  CUT_DIFF, MIN_FACE_SIDE, categoryFrom, decodeYolox, decodeYunet, faceCrop, frameDiff, imageCategories, letterboxScale, nms,
+} from "./lib/core.js";
 
-ort.env.wasm.numThreads = 1;
+const role = new URL(self.location.href).searchParams.get("role");
+// Threads need cross-origin isolation, which only the offscreen document has (the video engine is an iframe in the page).
+ort.env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 2) >> 1)) : 1;
 ort.env.wasm.proxy = false;
 ort.env.wasm.wasmPaths = new URL("./vendor/ort/", import.meta.url).href;
 
-const role = new URL(self.location.href).searchParams.get("role");
-const PERSON = { size: 416, threshold: 0.3, nms: 0.45 };
+const PERSON = { size: 416, threshold: 0.3, imageThreshold: 0.4, nms: 0.45 };
 const FACE = { size: 640, threshold: 0.7, nms: 0.3 };
-const GENDER = 224;
+// Gender of a face crop: logits [woman, man]. MobileNetV3-Large at 128 px, distilled from the Mac app's ViT on FairFace
+// (Models/browser/), normalisation in the graph, so it takes 0-255 RGB. `map` scales a channel value to the input.
+const GENDER = { name: "classifier", size: 128, map: (v) => v };
 
 const sessions = {};
 const session = (name) =>
@@ -21,10 +26,12 @@ const session = (name) =>
   }));
 
 const canvases = {};
-function pixels(bitmap, size, sx = 0, sy = 0, sw = bitmap.width, sh = bitmap.height, letterbox = true, fill = "#727272") {
+function pixels(bitmap, size, sx = 0, sy = 0, sw = bitmap.width, sh = bitmap.height, letterbox = true, fill = "#727272", flip = false) {
   const c = (canvases[size] ??= new OffscreenCanvas(size, size));
   const ctx = c.getContext("2d", { willReadFrequently: true });
   const r = letterbox ? letterboxScale(sw, sh, size) : null;
+  ctx.setTransform(flip ? -1 : 1, 0, 0, 1, flip ? size : 0, 0);
+  ctx.imageSmoothingQuality = "high";
   ctx.fillStyle = fill;
   ctx.fillRect(0, 0, size, size);
   if (r) ctx.drawImage(bitmap, sx, sy, sw, sh, 0, 0, sw * r, sh * r);
@@ -42,11 +49,11 @@ function tensor(rgba, size, order, map) {
 const BGR = [2, 1, 0], RGB = [0, 1, 2];
 const toUnit = (b, w, h) => [b[0] / w, b[1] / h, b[2] / w, b[3] / h];
 
-async function persons(bitmap) {
+async function persons(bitmap, threshold = PERSON.threshold) {
   const s = await session("yolox_nano");
   const { data, r } = pixels(bitmap, PERSON.size, 0, 0, bitmap.width, bitmap.height, true, "#727272");
   const out = await s.run({ [s.inputNames[0]]: tensor(data, PERSON.size, BGR, (v) => v) });
-  const dets = nms(decodeYolox(out[s.outputNames[0]].data, PERSON.size, PERSON.threshold), PERSON.nms);
+  const dets = nms(decodeYolox(out[s.outputNames[0]].data, PERSON.size, threshold), PERSON.nms);
   return dets.map((d) => ({ box: toUnit(d.box.map((v) => v / r), bitmap.width, bitmap.height), score: d.score }));
 }
 
@@ -59,12 +66,42 @@ async function faces(bitmap) {
   return dets.map((d) => ({ box: toUnit(d.box.map((v) => v / r), bitmap.width, bitmap.height), score: d.score }));
 }
 
-async function pWoman(bitmap) {
-  const s = await session("gender");
-  const { data } = pixels(bitmap, GENDER, 0, 0, bitmap.width, bitmap.height, false);
-  const out = await s.run({ [s.inputNames[0]]: tensor(data, GENDER, RGB, (v) => v / 127.5 - 1) });
+async function pWoman(bitmap, [sx, sy, sw, sh] = [0, 0, bitmap.width, bitmap.height], flip = false) {
+  const s = await session(GENDER.name);
+  const { data } = pixels(bitmap, GENDER.size, sx, sy, sw, sh, false, "#000", flip);
+  const out = await s.run({ [s.inputNames[0]]: tensor(data, GENDER.size, RGB, GENDER.map) });
   const [f, m] = out[s.outputNames[0]].data; // id2label: 0 Female, 1 Male
   return 1 / (1 + Math.exp(m - f));
+}
+
+// A still image gets one look, where a video gets many: the face is classified as cropped, mirrored, and with more
+// context, and keeps a category only when all three agree. Disagreement is Unknown (hidden in strict mode).
+async function faceCategory(bitmap, box) {
+  const W = bitmap.width, H = bitmap.height;
+  const wide = [box[0] - box[2] * 0.125, box[1] - box[3] * 0.125, box[2] * 1.25, box[3] * 1.25];
+  const views = [[faceCrop(box, W, H), false], [faceCrop(box, W, H), true], [faceCrop(wide, W, H), false]];
+  let category = null;
+  for (const [crop, flip] of views) {
+    const c = categoryFrom(await pWoman(bitmap, crop, flip));
+    if (c === "unknown" || (category && c !== category)) return "unknown";
+    category = c;
+  }
+  return category;
+}
+
+// A still image: who is in it. Faces too small to classify, and people with no face, are Unknown.
+const MAX_FACES = 12;
+async function image(bitmap) {
+  const W = bitmap.width, H = bitmap.height;
+  const p = (await persons(bitmap, PERSON.imageThreshold)).map((d) => d.box.map((v, i) => v * (i % 2 ? H : W)));
+  const f = await faces(bitmap);
+  const out = [];
+  for (const [i, d] of f.entries()) {
+    const box = d.box.map((v, k) => v * (k % 2 ? H : W));
+    const small = Math.min(box[2], box[3]) < MIN_FACE_SIDE;
+    out.push({ box, category: small || i >= MAX_FACES ? "unknown" : await faceCategory(bitmap, box) });
+  }
+  return { categories: imageCategories(p, out), persons: p.length, faces: f.length };
 }
 
 // Scene cuts, per guard: compare a 32x32 thumbnail with the previous frame of the same playback generation.
@@ -87,6 +124,14 @@ async function pump() {
     const [key, msg] = queue.entries().next().value;
     queue.delete(key);
     try {
+      if (msg.type === "image") {
+        const t0 = performance.now();
+        const bitmap = await createImageBitmap(msg.blob);
+        const r = await image(bitmap);
+        bitmap.close();
+        self.postMessage({ job: msg.job, ...r, ms: performance.now() - t0 });
+        continue;
+      }
       const bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(msg.pixels), msg.width, msg.height));
       if (msg.type === "detect") {
         const t0 = performance.now();
@@ -99,7 +144,7 @@ async function pump() {
       }
       bitmap.close();
     } catch (err) {
-      self.postMessage({ type: "error", id: msg.id, sid: msg.sid, trackId: msg.trackId, error: String(err?.message || err) });
+      self.postMessage({ type: "error", job: msg.job, id: msg.id, sid: msg.sid, trackId: msg.trackId, error: String(err?.message || err) });
     }
   }
   busy = false;
@@ -107,14 +152,14 @@ async function pump() {
 
 self.onmessage = ({ data: msg }) => {
   if (msg.type === "warmup") {
-    const names = role === "detect" ? ["yolox_nano", "yunet"] : ["gender"];
+    const names = { detect: ["yolox_nano", "yunet"], classify: [GENDER.name], image: ["yolox_nano", "yunet", GENDER.name] }[role];
     Promise.all(names.map(session)).then(
       () => self.postMessage({ type: "ready", role }),
       (err) => self.postMessage({ type: "error", error: String(err?.message || err) }),
     );
     return;
   }
-  const key = msg.type === "detect" ? `frame:${msg.id}` : `${msg.id}:${msg.trackId}`;
+  const key = msg.type === "image" ? `image:${msg.job}` : msg.type === "detect" ? `frame:${msg.id}` : `${msg.id}:${msg.trackId}`;
   queue.delete(key);
   if (msg.type === "classify" && queue.size >= 4) {
     const [oldest, old] = queue.entries().next().value;

@@ -9,12 +9,12 @@ const SAMPLE_LONG_SIDE = 640;
 const MIN_W = 120, MIN_H = 68;
 const MIN_FACE_SIDE = 32, MIN_BODY_HEIGHT = 40; // video pixels; smaller stays Unknown (Sources/SitrCore/Category.swift)
 const STALL_MS = 1200; // a playing video whose newest analysed frame is older than this counts as unsure
-// Re-classify often while unsure, and keep re-checking people who are shown: the ViT can flip on a profile or a
-// blurry frame, and showing someone is the costly mistake. Hidden people are re-checked rarely.
-const RECHECK_UNKNOWN_MS = 700, RECHECK_SHOWN_MS = 1500, RECHECK_HIDDEN_MS = 4000;
+// Re-classify often while unsure, and keep re-checking people who are shown: the classifier can flip on a profile or
+// a blurry frame, and showing someone is the costly mistake. Hidden people are re-checked rarely. A crop costs ~20 ms.
+const RECHECK_UNKNOWN_MS = 300, RECHECK_SHOWN_MS = 700, RECHECK_HIDDEN_MS = 3000;
 const REVEAL_AFTER = 3; // consecutive confident results before a person is shown; hiding takes one
 const REVEAL_TTL_MS = 5000; // a shown person with no agreeing result for this long goes back to Unknown
-const ENGINE_IDLE_MS = 60000; // drop the engine (and its ~100 MB of models) after a minute without frames
+const ENGINE_IDLE_MS = 60000; // drop the engine (and its models and WASM heaps) after a minute without frames
 
 const EXT_ORIGIN = new URL(chrome.runtime.getURL("")).origin;
 // Debug readout on the overlay (data-sitr-blur) only in unpacked builds: store installs have an update_url, and
@@ -78,6 +78,7 @@ function grab(source, [sx, sy, sw, sh], width, height) {
     c.height = height;
   }
   try {
+    grabCtx.imageSmoothingQuality = "high"; // big downscales (a face crop to 128 px) alias otherwise
     grabCtx.drawImage(source, sx, sy, sw, sh, 0, 0, width, height);
     return { pixels: grabCtx.getImageData(0, 0, width, height).data.buffer, width, height };
   } catch (err) {
@@ -254,7 +255,7 @@ class Guard {
     for (const t of due) {
       const f = t.face.box;
       try {
-        send({ type: "classify", id: this.id, trackId: t.id, gen: t.gen, ...grab(bitmap, faceCrop([f[0] * bw, f[1] * bh, f[2] * bw, f[3] * bh], bw, bh), 224, 224) });
+        send({ type: "classify", id: this.id, trackId: t.id, gen: t.gen, ...grab(bitmap, faceCrop([f[0] * bw, f[1] * bh, f[2] * bw, f[3] * bh], bw, bh), 128, 128) });
       } catch {
         t.pending = false;
       }

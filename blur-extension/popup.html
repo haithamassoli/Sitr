@@ -36,7 +36,7 @@
   <div class="row">
     <div>
       <h1 data-en="Sitr Blur">ستر · التغبيش</h1>
-      <div class="muted" data-en="Hides people in web videos, on your device.">يخفي الأشخاص في فيديوهات الويب، على جهازك فقط.</div>
+      <div class="muted" data-en="Hides people in web videos and images, on your device.">يخفي الأشخاص في فيديوهات وصور الويب، على جهازك فقط.</div>
     </div>
     <input id="enabled" class="switch" type="checkbox" aria-label="On">
   </div>
@@ -83,6 +83,7 @@
     <input id="padding" type="range" min="0" max="50">
   </fieldset>
 
+  <label class="check"><input id="images" type="checkbox"><span><span data-en="Hide in images too">الإخفاء في الصور أيضًا</span><br><span class="muted" data-en="Images stay blurred until checked; images with someone hidden stay covered.">تبقى الصور مغبّشة حتى تُفحص، والصور التي فيها من يجب إخفاؤه تبقى مغطاة.</span></span></label>
   <label class="check"><input id="failClosed" type="checkbox"><span><span data-en="Cover the whole video when unsure">غطِّ الفيديو كاملًا عند الشك</span><br><span class="muted" data-en="While loading, after a seek, or when a video cannot be analysed (DRM).">أثناء التحميل وبعد التقديم، أو إن تعذّر تحليل الفيديو (محمي).</span></span></label>
   <hr>
   <div class="muted"><span data-en="Pause or resume:">إيقاف مؤقت أو استئناف:</span> <kbd id="shortcut">Alt+Shift+B</kbd></div>

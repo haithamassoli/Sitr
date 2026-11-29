@@ -7,7 +7,8 @@ version=$(python3 -c 'import json; print(json.load(open("manifest.json"))["versi
 mkdir -p ../build
 archive="../build/sitr-blur-extension-$version.zip"
 rm -f "$archive"
-zip -q -r "$archive" manifest.json background.js content.js blur.js engine.html engine.js worker.js popup.html popup.js \
+zip -q -r "$archive" manifest.json background.js content.js blur.js images.js engine.html engine.js offscreen.html offscreen.js \
+  worker.js popup.html popup.js \
   lib icons licenses vendor models -x '*.DS_Store'
 python3 - "$archive" <<'PY'
 import json, sys, zipfile
@@ -16,7 +17,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     m = json.loads(z.read('manifest.json'))
     assert m['manifest_version'] == 3
     need = [m['background']['service_worker'], m['action']['default_popup'], 'engine.js', 'worker.js',
-            'models/yolox_nano.onnx', 'models/yunet.onnx', 'models/gender.onnx',
+            'models/yolox_nano.onnx', 'models/yunet.onnx', 'models/classifier.onnx', 'offscreen.html', 'offscreen.js',
             'vendor/ort/ort.wasm.min.mjs', 'vendor/ort/ort-wasm-simd-threaded.mjs', 'vendor/ort/ort-wasm-simd-threaded.wasm']
     need += [p for w in m['web_accessible_resources'] for p in w['resources']]
     need += list(m['icons'].values()) + [f for c in m['content_scripts'] for f in c['js']]

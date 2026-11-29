@@ -1,4 +1,4 @@
-models/gender.onnx — license and notices
+dima806/fairface_gender_image_detection (teacher of models/classifier.onnx) — license and notices
 =========================================
 
 Model weights: dima806/fairface_gender_image_detection (Hugging Face), a ViT-B/16 fine-tune of

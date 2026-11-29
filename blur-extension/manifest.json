@@ -2,14 +2,30 @@
   "manifest_version": 3,
   "name": "Sitr Blur",
   "version": "0.1.0",
-  "description": "Hide women, men or everyone in web videos with blur, pixels or a solid colour. Runs on your device, CPU only.",
+  "description": "Hide women, men or everyone in web videos and images with blur, pixels or a solid colour. Runs on your device, CPU only.",
   "minimum_chrome_version": "120",
-  "permissions": ["storage", "activeTab"],
-  "background": { "service_worker": "background.js", "type": "module" },
+  "permissions": [
+    "storage",
+    "activeTab",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
   "content_scripts": [
     {
-      "matches": ["http://*/*", "https://*/*"],
-      "js": ["content.js"],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_start",
       "all_frames": true
     }
@@ -17,19 +33,48 @@
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
   },
+  "cross_origin_embedder_policy": {
+    "value": "require-corp"
+  },
+  "cross_origin_opener_policy": {
+    "value": "same-origin"
+  },
   "commands": {
     "toggle-blur": {
-      "suggested_key": { "default": "Alt+Shift+B" },
+      "suggested_key": {
+        "default": "Alt+Shift+B"
+      },
       "description": "Pause or resume hiding"
     }
   },
   "action": {
     "default_popup": "popup.html",
     "default_title": "Sitr Blur",
-    "default_icon": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" }
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
   },
-  "icons": { "16": "icons/icon-16.png", "32": "icons/icon-32.png", "48": "icons/icon-48.png", "128": "icons/icon-128.png" },
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "web_accessible_resources": [
-    { "resources": ["blur.js", "lib/core.js", "engine.html"], "matches": ["http://*/*", "https://*/*"] }
+    {
+      "resources": [
+        "blur.js",
+        "images.js",
+        "lib/core.js",
+        "engine.html"
+      ],
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ]
+    }
   ]
 }

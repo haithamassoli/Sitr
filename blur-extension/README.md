@@ -1,8 +1,9 @@
 # Sitr Blur (browser extension)
 
-Hides women, men or everyone in web videos as they play: YouTube first, and any site with a readable `<video>`.
-Detection runs in the browser on the CPU (ONNX Runtime Web, WASM SIMD, one thread per worker). The extension
-has no network permission beyond the page it runs on, and frames stay in memory.
+Hides women, men or everyone in web videos as they play and in page images (`<img>`, like HaramBlur): YouTube first,
+and any site with a readable `<video>`. Detection runs in the browser on the CPU (ONNX Runtime Web, WASM SIMD), no GPU,
+no server. Pixels stay in memory; the only network use is re-fetching image addresses the page already loads (no
+cookies, no referrer) so cross-origin pictures can be read.
 
 It is separate from the Mac app and from `browser-extension/` (Sitr Music), and needs neither.
 
@@ -16,6 +17,7 @@ It is separate from the Mac app and from `browser-extension/` (Sitr Music), and 
 | Style | Blur, Pixels, Solid colour (with colour picker) |
 | Strength | Blur radius / pixel size, 1–100 |
 | Extra margin | 0–50 % around each person |
+| Images | Also hide people in images (default on): every image starts blurred and is shown once checked |
 | Cover when unsure | Whole-video cover while loading, after a seek (solid while the frame is still buffering), when detection stalls, or when the video can't be read (DRM, cross-origin) |
 | Per site | On/off for the current site |
 | Shortcut | Alt+Shift+B pauses or resumes everywhere (change it at `chrome://extensions/shortcuts`) |
@@ -23,39 +25,70 @@ It is separate from the Mac app and from `browser-extension/` (Sitr Music), and 
 ## How it works
 
 ```
-content.js → blur.js (page, isolated world)          engine.html (hidden extension iframe)
-  finds <video>, reads an RGBA frame at 8 fps  ──►     worker.js?role=detect   YOLOX-Nano 416 → persons
-  tracks people (port of Tracker.swift)        ◄──                            YuNet 640     → faces
-  sends 224 px face crops                      ──►     worker.js?role=classify FairFace ViT  → P(woman)
-  paints the cover on a canvas over the video every animation frame
+videos  content.js → blur.js (page)                     engine.html (hidden extension iframe, per page, 1 thread)
+          RGBA frame at 8 fps                    ──►     worker.js?role=detect   YOLOX-Nano 416 → persons, YuNet 640 → faces
+          tracks people (port of Tracker.swift)  ◄──
+          128 px face crops                      ──►     worker.js?role=classify MobileNetV3 128 → P(woman)
+          paints the cover over the video every animation frame
+
+images  content.js: <style> img:not([data-sitr-ok]) { filter: blur } at document_start, before first paint
+        images.js: MutationObserver + load events find <img>; IntersectionObserver sends the ones near the viewport
+          image URL ──► background.js ──► offscreen.html (one per browser, cross-origin isolated, 4 threads)
+                                            fetch (no cookies) → worker.js?role=image: persons, faces, 3-view gender
+          categories ◄── marks the image data-sitr-ok when no one in it is hidden
 ```
 
-- Frames cross as transferable RGBA buffers. Transferring a video-backed `ImageBitmap` to the extension process
+- Video frames cross as transferable RGBA buffers. Transferring a video-backed `ImageBitmap` to the extension process
   hung the page in Chrome 152.
-- Classification runs once per tracked person and is re-checked while they are on screen. Hiding takes one
-  confident result; showing someone takes three in a row, so a profile the ViT gets wrong once is still covered.
-  In strict mode one uncertain result hides again, and a shown person with no agreeing result for 5 s goes back
-  to Unknown.
-- Face crops come from a full-resolution snapshot of the same frame YuNet saw. A scene cut (32x32 luma difference)
-  or two people crossing resets those tracks' categories, and replies for the old generation are dropped.
-- The cover is the union of the smoothed box and the latest detection, so smoothing never trails a mover.
-- Picture-in-picture is exited while hiding is on: the PiP window shows the bare video, outside any overlay.
-- Measured on an M-series Mac, one thread: YOLOX-Nano 36 ms, YuNet 26 ms, ViT int8 ~800 ms per face (in its own
-  worker, so detection keeps running). YouTube keeps 60 fps with no long tasks.
+- Video: classification runs per tracked person and is re-checked while they are on screen. Hiding takes one
+  confident result; showing someone takes three in a row. In strict mode one uncertain result hides again, and a shown
+  person with no agreeing result for 5 s goes back to Unknown. A scene cut (32x32 luma difference) or two people
+  crossing resets those tracks' categories, and replies for the old generation are dropped.
+- Images get one look instead of many frames, so each face is classified three times (as cropped, mirrored, and with
+  25 % more context) and keeps a category only when all three agree. A person with no visible face, a face under 32 px,
+  or a disagreement is Unknown. The whole image stays covered when anyone in it is hidden.
+- Images under 48 px on the short side (icons, sprites) are never covered. `blob:` images and images the engine can't
+  fetch are re-encoded in the page when the page's copy is readable; otherwise they stay covered ("cover when
+  unsure"). Verdicts are cached per URL (2,000 per page, 3,000 in the engine) in memory only.
+- The offscreen document has COOP/COEP from the manifest, so `crossOriginIsolated` is true and ORT runs 4 WASM threads.
+  The video engine stays an iframe in the page (a page-embedded frame can't be isolated) on 1 thread.
 
-| Model | Licence | Size |
-|---|---|---|
-| [YOLOX-Nano](https://github.com/Megvii-BaseDetection/YOLOX) 0.1.1rc0 ONNX | Apache-2.0 | 3.7 MB |
-| [YuNet 2023mar](https://huggingface.co/opencv/face_detection_yunet) | MIT | 0.2 MB |
-| [dima806/fairface_gender_image_detection](https://huggingface.co/dima806/fairface_gender_image_detection) int8 ONNX ([onnx-community](https://huggingface.co/onnx-community/fairface_gender_image_detection-ONNX)), the Mac app's model | Apache-2.0, FairFace CC BY 4.0 | 87 MB |
-| [onnxruntime-web](https://www.npmjs.com/package/onnxruntime-web) 1.31.1, WASM build only | MIT | 15 MB |
+### Models
 
-Licence texts are in `licenses/`.
+| Model | Licence | Size | ms, 1 thread | ms, 4 threads |
+|---|---|---|---|---|
+| [YOLOX-Nano](https://github.com/Megvii-BaseDetection/YOLOX) 0.1.1rc0, 416 | Apache-2.0 | 3.7 MB | 36–50 | 24–27 |
+| [YuNet 2023mar](https://huggingface.co/opencv/face_detection_yunet), 640 | MIT | 0.2 MB | 26–31 | 12–16 |
+| Gender: MobileNetV3-Large 128, trained here (`Models/browser/`, `licenses/SOURCE-classifier.md`) | Sitr's; FairFace CC BY 4.0 | 17 MB | 18 | 6 |
+| [onnxruntime-web](https://www.npmjs.com/package/onnxruntime-web) 1.31.1, WASM build only | MIT | 15 MB | | |
+
+Measured on an M3 in Chrome for Testing 152 with other jobs running, p50. The previous gender model, the Mac app's
+FairFace ViT-B/16 (int8, 87 MB), took 970–1700 ms per face on 1 thread and 370–415 ms on 4.
+
+### Choosing the gender model
+
+Nine CPU-friendly backbones were timed in ORT Web WASM (untrained, speed only), then the fastest four were trained on
+all 86k FairFace 1.25 faces, cropped exactly as the extension crops them (YuNet, 1.4x square), with the ViT as teacher
+(0.5 cross-entropy + 0.5 KL at T=2). Accuracy is on the Mac app's Wikimedia Commons set (232 single-face portraits:
+hijab, children, profiles, low light) and FairFace validation (10,919 faces); Unknown = below 0.80 either way.
+
+| Model | WASM 1 thread | Commons acc | FairFace acc | Women shown as men, 3 views (Commons / FairFace 2 views) | Men covered, same |
+|---|---|---|---|---|---|
+| ViT-B/16 int8 (before) | 970–1700 ms | 92.7 % | 95.0 % | 2.4 % / 3.1 % | 4.6 % / 6.9 % |
+| MobileNetV3-Small 128 | 6 ms | 94.0 % | 94.0 % | 1.2 % / 2.1 % | 23.1 % / 12.2 % |
+| **MobileNetV3-Large 128 (shipped)** | 18 ms | **95.7 %** | 94.7 % | **1.2 % / 2.3 %** | 15.4 % / 9.4 % |
+
+"Women shown as men" is the costly error when hiding women; "men covered" is the price (strict mode covers Unknown).
+Other numbers from the same runs: int8 QDQ was 5–50 % *slower* than fp32 in this WASM build and lost accuracy
+(MobileNetV3-Small int8: 53 %), so fp32 ships. Temperature scaling moved Unknown by about one point, so it was dropped.
+Backbones timed but not trained: EfficientNet-B0 160 (43 ms), ConvNeXt-Atto 160 (51 ms), RepViT-M0.9 160 (50 ms),
+MobileViTv2-050 160 (30 ms), ResNet-18 160 (105 ms).
 
 ## Develop
 
 ```sh
-./fetch-assets.sh   # downloads vendor/ort and models/ (gitignored), checks SHA-256
+./fetch-assets.sh   # downloads vendor/ort and the detectors into models/ (gitignored), checks SHA-256;
+                    # models/classifier.onnx is committed
 npm test            # node --test, pure logic in lib/core.js
 ```
 
@@ -68,9 +101,13 @@ never write it, so pages can't learn who was classified as what.
 
 ## Limits
 
-- Not covered: people the detector misses (small or far away, heavy occlusion), `<img>`, CSS backgrounds,
-  `<canvas>` players, and videos in a native `<video>` fullscreen (site players such as YouTube's are fine).
-- Women/men accuracy is the ViT's: 93.7 % on the Mac app's eval, lower on profiles and blurry frames.
+- Not covered: people the detector misses (small or far away, heavy occlusion), CSS background images, images inside
+  shadow roots, SVG `<image>`, `<canvas>` players, and videos in a native `<video>` fullscreen (site players such as
+  YouTube's are fine). Animated GIFs are judged on their first frame.
+- Images are covered whole, not per person; the shape option applies to videos.
+- Women/men accuracy: see the table above; lower on children (81–90 %), profiles and blurry frames.
+- Each analysed image URL is downloaded a second time (the extension's requests don't share the page's cache entry).
+  Images that need cookies stay covered unless the page's own copy is readable (same-origin or CORS).
 - A newly appearing person can be visible for about one detection interval (~125–200 ms) before the cover.
 - A page controls its own DOM and can remove the overlay or take the engine iframe's port; with "cover when
   unsure" on, a dead engine leaves the video covered, and a silent engine is recreated after 4 s.

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULTS, normalizeSettings, siteEnabled, shouldHide, categoryFrom, iou, nms, decodeYolox, decodeYunet, faceCrop,
-  fitRect, intersect, pad, Tracker, frameDiff, CUT_DIFF,
+  fitRect, intersect, pad, Tracker, frameDiff, CUT_DIFF, imageCategories, imageFilter,
 } from "../lib/core.js";
 
 const near = (a, b, eps = 1e-6) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < eps, `${a} vs ${b}`));
@@ -181,4 +181,18 @@ test("people crossing lose their categories instead of swapping them", () => {
   t.update([[0.29, 0.2, 0.2, 0.6], [0.31, 0.2, 0.2, 0.6]], 200); // overlapping: either box fits either track
   assert.equal(a.category, "unknown");
   assert.equal(b.category, "unknown");
+});
+
+test("imageCategories: faces give categories, faceless people are unknown, faces outside every box still count", () => {
+  const persons = [[0, 0, 100, 300], [200, 0, 100, 300], [400, 0, 100, 300]];
+  const faces = [{ box: [30, 10, 40, 40], category: "woman" }, { box: [230, 10, 40, 40], category: "man" }, { box: [700, 10, 40, 40], category: "unknown" }];
+  assert.deepEqual(imageCategories(persons, faces), ["woman", "man", "unknown", "unknown"]);
+  assert.deepEqual(imageCategories([], []), []);
+  assert.deepEqual(imageCategories([[0, 0, 500, 500]], [{ box: [10, 10, 20, 20], category: "man" }, { box: [300, 10, 20, 20], category: "woman" }]), ["man", "woman"]);
+});
+
+test("imageFilter follows the cover style", () => {
+  assert.equal(imageFilter({ style: "blur", intensity: 60 }), "blur(28px)");
+  assert.equal(imageFilter({ style: "solid", intensity: 60 }), "url(#sitr-blur-solid)");
+  assert.equal(imageFilter({ style: "pixelate", intensity: 60 }), "url(#sitr-blur-pixels)");
 });

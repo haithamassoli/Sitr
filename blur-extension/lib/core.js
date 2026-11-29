@@ -11,6 +11,7 @@ export const DEFAULTS = Object.freeze({
   intensity: 60, // 1..100
   padding: 15, // percent of the box, each side
   failClosed: true, // cover the whole video while loading, after a seek, or when its pixels cannot be read
+  images: true, // also hide people in <img> (whole image)
   disabledSites: [],
 });
 
@@ -21,7 +22,7 @@ const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 export function normalizeSettings(raw) {
   const s = { ...DEFAULTS };
   if (!raw || typeof raw !== "object") return s;
-  for (const k of ["enabled", "strict", "failClosed"]) if (typeof raw[k] === "boolean") s[k] = raw[k];
+  for (const k of ["enabled", "strict", "failClosed", "images"]) if (typeof raw[k] === "boolean") s[k] = raw[k];
   for (const [k, ok] of Object.entries(ONE_OF)) if (ok.includes(raw[k])) s[k] = raw[k];
   if (typeof raw.color === "string" && /^#[0-9a-f]{6}$/i.test(raw.color)) s.color = raw.color;
   if (Number.isFinite(raw.intensity)) s.intensity = clamp(Math.round(raw.intensity), 1, 100);
@@ -251,4 +252,31 @@ export class Tracker {
     else Object.assign(t, { contrary: category, contraryHits: 1 });
     if (t.contraryHits >= needed) Object.assign(t, { category, contrary: null, contraryHits: 0, verifiedAt: now });
   }
+}
+
+// ---- images ----
+// Natural size below this on the short side: icons, sprites, tracking pixels. Not analysed, never covered.
+export const IMAGE_MIN_SIDE = 48;
+export const MIN_FACE_SIDE = 32; // pixels of the source; smaller faces stay Unknown (Sources/SitrCore/Category.swift)
+
+// Categories for one still image. persons: boxes; faces: [{ box, category }] (category "unknown" when the face was too
+// small to classify). A face belongs to the smallest person covering 60 % of it; a person with no face is Unknown,
+// and a face no person box covers still counts (close-up portraits).
+export function imageCategories(persons, faces) {
+  const withFace = new Set();
+  for (const f of faces) {
+    let best = -1;
+    persons.forEach((p, i) => {
+      if (coverage(f.box, p) >= 0.6 && (best < 0 || p[2] * p[3] < persons[best][2] * persons[best][3])) best = i;
+    });
+    if (best >= 0) withFace.add(best);
+  }
+  return [...faces.map((f) => f.category), ...persons.filter((_, i) => !withFace.has(i)).map(() => "unknown")];
+}
+
+// CSS filter for a hidden image, from the cover style. Pixels and solid colour are SVG filters the content script adds.
+export function imageFilter(s) {
+  if (s.style === "solid") return "url(#sitr-blur-solid)";
+  if (s.style === "pixelate") return "url(#sitr-blur-pixels)";
+  return `blur(${Math.round(4 + s.intensity * 0.4)}px)`;
 }
