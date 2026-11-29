@@ -73,7 +73,9 @@ function consider(img) {
   if (!url) return;
   if (state.get(img)?.url === url) return;
   img.removeAttribute(OK); // a new picture in a known element: covered until its own verdict
-  if (Math.min(img.naturalWidth, img.naturalHeight) < IMAGE_MIN_SIDE) return apply(img, url, []);
+  // Icons: small both as decoded (naturalWidth is density-corrected for srcset 2x/3x) and as drawn.
+  const r = img.getBoundingClientRect();
+  if (Math.max(Math.min(img.naturalWidth, img.naturalHeight), Math.min(r.width, r.height)) < IMAGE_MIN_SIDE) return apply(img, url, []);
   if (cache.has(url)) return apply(img, url, cache.get(url));
   if (!near.has(img)) return; // analysed when it scrolls close (the IntersectionObserver comes back)
   if (!waiting.has(url)) waiting.set(url, new Set());
@@ -96,6 +98,11 @@ function pump() {
     inFlight++;
     analyse(next, imgs).catch(() => null).then((cats) => {
       inFlight--;
+      if (cats === undefined) { // the shared engine is full: back in line, try again shortly
+        waiting.set(next, imgs);
+        setTimeout(pump, 2000);
+        return;
+      }
       // Unreadable stays covered (with "cover when unsure") until the element's src changes or settings change.
       if (cats && next.length < 4096) cache.set(next, cats);
       if (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
@@ -120,22 +127,49 @@ async function ask(url) {
   return { error: "no answer" };
 }
 
-// What is on screen is what gets judged. When the page can read its own copy (same origin, data:, blob:, CORS), those
-// pixels are sent. Otherwise the engine fetches the URL without cookies; a signed-in page can be served a different
-// picture than that anonymous fetch, so a fetched picture whose shape differs from the displayed one does not count.
+// What is on screen is what gets judged. When the page can read its own copy (same origin, data:, blob:, CORS), its
+// bytes are sent as a data: URL (every frame of an animation survives; a canvas copy would keep one). Otherwise the
+// engine fetches the URL without cookies; a signed-in page can be served a different picture than that anonymous fetch,
+// so a fetched picture whose shape differs from the displayed one does not count. Returns categories, null when
+// unreadable, undefined when the engine is busy.
 async function analyse(url, imgs) {
   const img = () => [...imgs].find((i) => i.isConnected && urlOf(i) === url);
   const own = () => { const i = img(); return i ? encode(i) : null; };
-  const huge = url.length > 2e6; // a huge data: URL is re-encoded smaller from the page instead
-  let data = huge || readable(url, img()) ? own() : null;
-  let r = data ? await ask(data) : null;
-  if (!r && !huge) {
+  let r = null;
+  if (readable(url, img())) {
+    const data = (await bytes(url, img())) ?? own();
+    if (data) r = await ask(data);
+  }
+  if (!r && !url.startsWith("data:")) {
     r = await ask(url);
     const i = img();
     if (r?.size && i && Math.abs(r.size[0] / r.size[1] - i.naturalWidth / i.naturalHeight) > 0.02) r = { error: "different picture" };
-    if (r?.error && (data = own())) r = await ask(data);
+    let data;
+    if (r?.error && !r.busy && (data = own())) r = await ask(data);
   }
+  if (r?.busy) return undefined;
   return Array.isArray(r?.categories) ? r.categories : null;
+}
+
+// The page's own copy of a readable image, as the browser has it (same request, usually its cache), as a data: URL.
+const MAX_BYTES = 20e6;
+async function bytes(url, img) {
+  if (!img) return null;
+  if (url.startsWith("data:")) return url.length <= MAX_BYTES * 1.4 ? url : null;
+  try {
+    const credentials = img.crossOrigin === "anonymous" || img.crossOrigin === "" ? "same-origin" : "include";
+    const res = await fetch(url, { credentials, cache: "force-cache" });
+    const blob = res.ok ? await res.blob() : null;
+    if (!blob || blob.size > MAX_BYTES) return null;
+    return await new Promise((resolve) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = () => resolve(null);
+      fr.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
 }
 
 function readable(url, img) {
@@ -160,16 +194,19 @@ function encode(img) {
 // ---- discovery ----
 const io = new IntersectionObserver((entries) => {
   for (const e of entries) {
-    if (e.isIntersecting) {
-      near.add(e.target);
-      const side = Math.min(e.boundingClientRect.width, e.boundingClientRect.height);
-      const r = Math.round((4 + settings.intensity * 0.4) * Math.max(1, side / 200));
-      e.target.style.setProperty("--sitr-b", `${r}px`);
-    } else near.delete(e.target);
+    if (e.isIntersecting) near.add(e.target);
+    else near.delete(e.target);
     if (e.isIntersecting) consider(e.target);
   }
   pump();
 }, { rootMargin: "400px" });
+
+// Blur radius follows the drawn size: a fixed radius leaves a big face recognisable.
+function radius(img, rect) {
+  const side = Math.min(rect.width, rect.height);
+  img.style.setProperty("--sitr-b", `${Math.round((4 + settings.intensity * 0.4) * Math.max(1, side / 200))}px`);
+}
+const ro = new ResizeObserver((entries) => { for (const e of entries) radius(e.target, e.contentRect); });
 
 const seen = new WeakSet();
 function watch(img) {
@@ -177,6 +214,7 @@ function watch(img) {
   seen.add(img);
   if (!shown(img)) img.removeAttribute(OK); // a clone of a shown image brings the mark with it, not the verdict
   io.observe(img);
+  ro.observe(img);
   consider(img);
 }
 
@@ -204,8 +242,10 @@ new MutationObserver((records) => {
       else if (r.target.tagName === "IMG" && r.target.getAttribute(OK) === token && !shown(r.target)) r.target.removeAttribute(OK); // forged mark
     } else {
       for (const n of r.addedNodes) watchTree(n);
+      for (const n of r.removedNodes) if (n.tagName === "SOURCE" && r.target.tagName === "PICTURE") invalidate(r.target.querySelector("img"));
       for (const n of r.removedNodes) if (n.nodeType === 1) for (const img of n.tagName === "IMG" ? [n] : n.getElementsByTagName("img")) {
         io.unobserve(img);
+        ro.unobserve(img);
         near.delete(img);
         seen.delete(img); // watched again if it comes back
       }
@@ -223,6 +263,7 @@ function rescan() {
   }
   for (const img of document.getElementsByTagName("img")) {
     const st = state.get(img);
+    if (seen.has(img)) radius(img, img.getBoundingClientRect()); // the strength may have changed
     if (st && !st.cats) state.delete(img); // unreadable last time: try again
     if (st?.cats && st.url === urlOf(img)) apply(img, st.url, st.cats);
     else if (seen.has(img)) consider(img);

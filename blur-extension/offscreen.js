@@ -5,7 +5,9 @@ import { isPublicHost } from "./lib/core.js";
 
 const CACHE_MAX = 3000;
 const MAX_BYTES = 20e6;
-const JOB_MS = 20000; // a job this slow means a stuck worker: replace it
+const JOB_MS = 20000; // a job running this long means a stuck worker: replace it
+const FETCH_MS = 15000;
+const MAX_QUEUE = 24; // jobs waiting for the worker, all tabs together; beyond this, tabs are asked to come back
 const IDLE_MS = 120000;
 const cache = new Map(); // url -> Promise<{ categories, size } | { error }>
 let lastUse = performance.now();
@@ -24,16 +26,23 @@ function getWorker() {
   if (worker) return worker;
   worker = new Worker("worker.js?role=image", { type: "module" });
   worker.onmessage = ({ data }) => {
+    if (data.started) return started(data.job);
     pending.get(data.job)?.(data);
     pending.delete(data.job);
   };
   worker.onerror = (e) => resetWorker(e.message || "worker failed");
   return worker;
 }
+// The deadline starts when the worker picks a job up, not while it waits behind other tabs' jobs.
+const timers = new Map();
+const started = (job) => timers.set(job, setTimeout(() => resetWorker("timeout"), JOB_MS));
 const run = (data, transfer = []) => new Promise((resolve) => {
   const job = nextJob++;
-  const timer = setTimeout(() => resetWorker("timeout"), JOB_MS);
-  pending.set(job, (r) => { clearTimeout(timer); resolve(r); });
+  pending.set(job, (r) => {
+    clearTimeout(timers.get(job));
+    timers.delete(job);
+    resolve(r);
+  });
   getWorker().postMessage({ type: "image", job, ...data }, transfer);
 });
 
@@ -75,8 +84,8 @@ async function analyse(url) {
     if (!["http:", "https:"].includes(u.protocol)) return { error: "scheme" };
     if (!isPublicHost(u.hostname)) return { error: "private host" };
   }
-  // no-store: the copy is analysed in memory and never lands in the HTTP cache on disk.
-  const res = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store" });
+  // no-store: the copy is analysed in memory and never lands in the HTTP cache on disk. The deadline covers the body.
+  const res = await fetch(url, { credentials: "omit", referrerPolicy: "no-referrer", cache: "no-store", signal: AbortSignal.timeout(FETCH_MS) });
   if (u.protocol !== "data:" && !isPublicHost(new URL(res.url).hostname)) return { error: "private host" }; // redirected inward
   if (!res.ok) return { error: `http ${res.status}` };
   const blob = await body(res);
@@ -88,6 +97,10 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
   // Only background.js routes requests here; content scripts (which have a tab) go through it.
   if (msg?.type !== "sitr-image-run" || typeof msg.url !== "string" || sender.tab) return;
   lastUse = performance.now();
+  if (!cache.has(msg.url) && pending.size >= MAX_QUEUE) {
+    reply({ error: "busy", busy: true });
+    return;
+  }
   open++;
   // data: URLs are one-off page encodings; caching them would only hold memory.
   let p = cache.get(msg.url);

@@ -108,13 +108,25 @@ async function image(bitmap) {
   return imageCategories(p, out);
 }
 
+// The format from the first bytes: a server's Content-Type can be missing or wrong.
+async function sniff(blob) {
+  const b = new Uint8Array(await blob.slice(0, 16).arrayBuffer());
+  const ascii = (i, s) => [...s].every((c, k) => b[i + k] === c.charCodeAt(0));
+  if (ascii(0, "GIF8")) return "image/gif";
+  if (ascii(0, "RIFF") && ascii(8, "WEBP")) return "image/webp";
+  if (b[0] === 0x89 && ascii(1, "PNG")) return "image/png";
+  if (ascii(4, "ftypavi")) return "image/avif";
+  return blob.type;
+}
+
 // The frames to judge: one for a still image; for an animation (GIF, animated WebP/PNG/AVIF) up to four spread over
 // it, since a later frame can show someone the first does not.
 async function frames(blob) {
-  if (typeof ImageDecoder === "undefined" || !/gif|webp|png|avif/.test(blob.type) || !(await ImageDecoder.isTypeSupported(blob.type))) {
+  const type = await sniff(blob);
+  if (typeof ImageDecoder === "undefined" || !/gif|webp|png|avif/.test(type) || !(await ImageDecoder.isTypeSupported(type))) {
     return [await createImageBitmap(blob)];
   }
-  const dec = new ImageDecoder({ data: blob.stream(), type: blob.type });
+  const dec = new ImageDecoder({ data: blob.stream(), type });
   try {
     await dec.completed;
     const n = dec.tracks.selectedTrack?.frameCount || 1;
@@ -151,6 +163,7 @@ async function pump() {
     queue.delete(key);
     try {
       if (msg.type === "image") {
+        self.postMessage({ job: msg.job, started: true });
         const t0 = performance.now();
         const bitmaps = msg.bitmap ? [msg.bitmap] : await frames(msg.blob);
         const categories = [];
