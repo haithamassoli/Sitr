@@ -74,7 +74,7 @@ FairFace ViT-B/16 (int8, 87 MB), took 970–1700 ms per face on 1 thread and 370
 
 ### Choosing the gender model
 
-Nine CPU-friendly backbones were timed in ORT Web WASM (untrained, speed only), then the fastest four were trained on
+Nine CPU-friendly backbones were timed in ORT Web WASM (untrained, speed only), then three of the fast ones were trained on
 all 86k FairFace 1.25 faces, cropped exactly as the extension crops them (YuNet, 1.4x square), with the ViT as teacher
 (0.5 cross-entropy + 0.5 KL at T=2). Accuracy is on the Mac app's Wikimedia Commons set (232 single-face portraits:
 hijab, children, profiles, low light) and FairFace validation (10,919 faces); Unknown = below 0.80 either way.
@@ -84,12 +84,16 @@ hijab, children, profiles, low light) and FairFace validation (10,919 faces); Un
 | ViT-B/16 int8 (before) | 970–1700 ms | 92.7 % | 95.0 % | 2.4 % / 3.1 % | 4.6 % / 6.9 % |
 | MobileNetV3-Small 128 | 6 ms | 94.0 % | 94.0 % | 1.2 % / 2.1 % | 23.1 % / 12.2 % |
 | **MobileNetV3-Large 128 (shipped)** | 18 ms | **95.7 %** | 94.7 % | **1.2 % / 2.3 %** | 15.4 % / 9.4 % |
+| EdgeNeXt-XXS 160 (4.8 MB) | 20 ms | 93.5 % | 95.1 % | 2.4 % / 1.9 % | 15.4 % / 8.4 % |
 
 End to end in Chrome (`worker.js?role=image` on all 366 Commons photos, the setting "hide women, strict"): 1 of 299
 women shown (0.3 %; a motion-blurred face neither detector finds), 42 of 67 men shown (40 of 50 when only one person
 is found; the rest have other people or faces in the frame, which strict mode covers). Before the half-size second look
 for frames with nobody found, extreme close-ups were missed and 5 of 299 women were shown. p50 178 ms, p95 347 ms per
 photo (up to 960 px, 4 threads, other jobs running). Person threshold 0.4 instead of 0.3 changed one image.
+
+EdgeNeXt is better on FairFace (its training distribution) and a third of the size, but twice as likely to show a woman
+on the Commons set (real web photos: hijab, children, profiles), so MobileNetV3-Large ships.
 
 "Women shown as men" is the costly error when hiding women; "men covered" is the price (strict mode covers Unknown).
 Other numbers from the same runs: int8 QDQ was 5–50 % *slower* than fp32 in this WASM build and lost accuracy
