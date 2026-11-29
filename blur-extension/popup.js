@@ -25,7 +25,8 @@ function render() {
 }
 
 async function save(patch) {
-  s = normalizeSettings({ ...s, ...patch });
+  const { settings } = await chrome.storage.sync.get("settings"); // re-read: never write back a stale copy
+  s = normalizeSettings({ ...normalizeSettings(settings), ...patch });
   render();
   await chrome.storage.sync.set({ settings: s });
 }
@@ -49,6 +50,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (k) $("shortcut").textContent = k;
   });
 
+  // The shortcut or another popup may change settings while this one is open: always edit the latest copy.
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== "sync" || !changes.settings) return;
+    s = normalizeSettings(changes.settings.newValue);
+    render();
+  });
   $("enabled").addEventListener("change", (e) => save({ enabled: e.target.checked }));
   $("site").addEventListener("change", (e) => save({
     disabledSites: e.target.checked ? s.disabledSites.filter((h) => h !== host) : [...s.disabledSites, host],

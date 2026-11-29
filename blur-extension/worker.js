@@ -2,7 +2,7 @@
 // (FairFace ViT on face crops). ONNX Runtime Web, WASM SIMD, one thread, CPU only. Frames arrive as RGBA buffers and
 // never leave memory.
 import * as ort from "./vendor/ort/ort.wasm.min.mjs";
-import { decodeYolox, decodeYunet, letterboxScale, nms } from "./lib/core.js";
+import { CUT_DIFF, decodeYolox, decodeYunet, frameDiff, letterboxScale, nms } from "./lib/core.js";
 
 ort.env.wasm.numThreads = 1;
 ort.env.wasm.proxy = false;
@@ -67,6 +67,15 @@ async function pWoman(bitmap) {
   return 1 / (1 + Math.exp(m - f));
 }
 
+// Scene cuts, per guard: compare a 32x32 thumbnail with the previous frame of the same playback generation.
+const thumbs = new Map(); // guard id -> { seq, data }
+function sceneCut(bitmap, id, seq) {
+  const data = pixels(bitmap, 32, 0, 0, bitmap.width, bitmap.height, false).data.slice();
+  const prev = thumbs.get(id);
+  thumbs.set(id, { seq, data });
+  return !!prev && prev.seq === seq && frameDiff(prev.data, data) > CUT_DIFF;
+}
+
 // One job at a time. Detection keeps only the newest frame; classification keeps the newest crop per track.
 const queue = new Map();
 let busy = false;
@@ -81,15 +90,16 @@ async function pump() {
       const bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(msg.pixels), msg.width, msg.height));
       if (msg.type === "detect") {
         const t0 = performance.now();
+        const cut = sceneCut(bitmap, msg.id, msg.seq);
         const p = await persons(bitmap);
         const f = msg.faces ? await faces(bitmap) : null;
-        self.postMessage({ type: "detected", id: msg.id, seq: msg.seq, persons: p, faces: f, ms: performance.now() - t0 });
+        self.postMessage({ type: "detected", id: msg.id, seq: msg.seq, sid: msg.sid, at: msg.at, cut, persons: p, faces: f, ms: performance.now() - t0 });
       } else {
-        self.postMessage({ type: "classified", id: msg.id, trackId: msg.trackId, pWoman: await pWoman(bitmap) });
+        self.postMessage({ type: "classified", id: msg.id, trackId: msg.trackId, gen: msg.gen, pWoman: await pWoman(bitmap) });
       }
       bitmap.close();
     } catch (err) {
-      self.postMessage({ type: "error", id: msg.id, seq: msg.seq, trackId: msg.trackId, error: String(err?.message || err) });
+      self.postMessage({ type: "error", id: msg.id, sid: msg.sid, trackId: msg.trackId, error: String(err?.message || err) });
     }
   }
   busy = false;

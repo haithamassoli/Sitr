@@ -138,13 +138,25 @@ export function pad(box, percent) {
   return [box[0] - dx, box[1] - dy, box[2] + 2 * dx, box[3] + 2 * dy];
 }
 
-// Port of Sources/SitrCore/Tracker.swift. Times in ms. Category evidence comes from the classifier, at most a few
-// times per second, so a flip needs at most FLIP consecutive results instead of the app's 3 frames.
+// Scene-cut test on two small RGBA thumbnails of the same size: mean absolute luma change, 0..1.
+// ponytail: global threshold (CUT_DIFF); a fast pan over high-contrast texture can trip it, which only costs a
+// re-classification. A histogram or per-block test is the upgrade if that shows up.
+export const CUT_DIFF = 0.18;
+export function frameDiff(a, b) {
+  let sum = 0;
+  const n = a.length / 4;
+  for (let i = 0; i < a.length; i += 4) {
+    sum += Math.abs(0.299 * (a[i] - b[i]) + 0.587 * (a[i + 1] - b[i + 1]) + 0.114 * (a[i + 2] - b[i + 2]));
+  }
+  return n ? sum / n / 255 : 0;
+}
+
+// Port of Sources/SitrCore/Tracker.swift. Times in ms. Category evidence comes from the classifier a few times a
+// second, so the number of results a category change needs is set per call (see classified).
 export class Tracker {
   static MATCH_IOU = 0.3;
   static SMOOTHING = 0.5;
   static PERSIST_MS = 500;
-  static FLIP = 2;
 
   tracks = [];
   #nextId = 1;
@@ -156,32 +168,59 @@ export class Tracker {
       if (v >= Tracker.MATCH_IOU) pairs.push([v, ti, bi]);
     }));
     pairs.sort((a, b) => b[0] - a[0]);
+    // A track that could be two boxes, or a box that could be two tracks: people crossing. Ids may swap, so the
+    // categories of everyone involved are forgotten rather than carried onto the wrong person.
+    const perT = new Map(), perB = new Map();
+    for (const [, ti, bi] of pairs) {
+      perT.set(ti, (perT.get(ti) || 0) + 1);
+      perB.set(bi, (perB.get(bi) || 0) + 1);
+    }
+    const ambiguous = new Set(pairs.filter(([, ti, bi]) => perT.get(ti) > 1 || perB.get(bi) > 1).map(([, ti]) => ti));
+    for (const ti of ambiguous) this.#forget(this.tracks[ti]);
     const usedT = new Set(), usedB = new Set();
     for (const [, ti, bi] of pairs) {
       if (usedT.has(ti) || usedB.has(bi)) continue;
       usedT.add(ti); usedB.add(bi);
       const t = this.tracks[ti], a = Tracker.SMOOTHING;
       t.rect = t.rect.map((v, i) => v + (boxes[bi][i] - v) * a);
+      t.last = boxes[bi];
       t.lastSeen = now;
       t.hits++;
     }
     boxes.forEach((b, bi) => {
-      if (!usedB.has(bi)) this.tracks.push({ id: this.#nextId++, rect: b, category: "unknown", lastSeen: now, hits: 1, contrary: null, contraryHits: 0, face: null, pending: false, classifiedAt: -Infinity });
+      if (usedB.has(bi)) return;
+      this.tracks.push({
+        id: this.#nextId++, gen: 0, rect: b, last: b, category: "unknown", lastSeen: now, hits: 1, contrary: null,
+        contraryHits: 0, face: null, pending: false, classifiedAt: -Infinity, verifiedAt: -Infinity, pWoman: null,
+      });
     });
-    this.expire(now);
-  }
-
-  expire(now) {
+    // Expiry only runs when a detection arrives, so a slow or stalled detector keeps people covered (the content
+    // script's stall timer then covers the whole video) instead of letting tracks lapse between results.
     this.tracks = this.tracks.filter((t) => now - t.lastSeen <= Tracker.PERSIST_MS);
-  }
-
-  // Shift lastSeen so a pause doesn't age tracks out.
-  hold(ms) {
-    for (const t of this.tracks) t.lastSeen += ms;
   }
 
   clear() {
     this.tracks = [];
+  }
+
+  // Scene cut: the person in a box may now be somebody else. Keep the boxes, forget who they were, and ignore
+  // classifier replies still in flight for the old generation.
+  cut() {
+    for (const t of this.tracks) this.#forget(t);
+  }
+
+  #forget(t) {
+    Object.assign(t, { gen: t.gen + 1, category: "unknown", contrary: null, contraryHits: 0, face: null, pending: false, classifiedAt: -Infinity, verifiedAt: -Infinity, pWoman: null });
+  }
+
+  get(id) {
+    return this.tracks.find((t) => t.id === id);
+  }
+
+  // Where to paint: the smoothed box grown to include the latest detection, so smoothing never trails a mover.
+  static coverBox(t) {
+    const x = Math.min(t.rect[0], t.last[0]), y = Math.min(t.rect[1], t.last[1]);
+    return [x, y, Math.max(t.rect[0] + t.rect[2], t.last[0] + t.last[2]) - x, Math.max(t.rect[1] + t.rect[3], t.last[1] + t.last[3]) - y];
   }
 
   // Attach each face to the smallest track that contains most of it.
@@ -196,21 +235,20 @@ export class Tracker {
     }
   }
 
-  // One classifier result. A track takes a new category after `needed` consecutive results agree; the content script
-  // passes 1 when that category gets hidden and 3 when it gets shown, so hiding is fast and revealing needs
-  // confirmation. A low-confidence result breaks the streak and changes nothing.
-  classified(id, category, needed = Tracker.FLIP, pWoman = null) {
-    const t = this.tracks.find((x) => x.id === id);
-    if (!t) return;
+  // One classifier result for track `id` as of generation `gen`. A track takes a new category, "unknown" included,
+  // after `needed` consecutive results agree; the content script passes 1 when that category gets hidden and 3 when
+  // it gets shown, so hiding is fast and revealing needs confirmation. verifiedAt is the last result that agreed.
+  classified(id, gen, category, needed, pWoman, now) {
+    const t = this.get(id);
+    if (!t || t.gen !== gen) return;
     t.pending = false;
-    if (pWoman != null) t.pWoman = pWoman;
-    if (category === "unknown" || category === t.category) {
-      t.contrary = null;
-      t.contraryHits = 0;
+    t.pWoman = pWoman;
+    if (category === t.category) {
+      Object.assign(t, { contrary: null, contraryHits: 0, verifiedAt: now });
       return;
     }
     if (category === t.contrary) t.contraryHits++;
     else Object.assign(t, { contrary: category, contraryHits: 1 });
-    if (t.contraryHits >= needed) Object.assign(t, { category, contrary: null, contraryHits: 0 });
+    if (t.contraryHits >= needed) Object.assign(t, { category, contrary: null, contraryHits: 0, verifiedAt: now });
   }
 }

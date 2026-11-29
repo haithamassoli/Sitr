@@ -7,7 +7,12 @@ const worker = (role) => {
   if (workers[role]) return workers[role];
   const w = new Worker(`worker.js?role=${role}`, { type: "module" });
   w.onmessage = ({ data }) => port?.postMessage(data);
-  w.onerror = (e) => port?.postMessage({ type: "error", error: e.message || "worker failed" });
+  w.onerror = (e) => {
+    // A dead worker is replaced on the next message instead of swallowing frames for the life of the page.
+    w.terminate();
+    if (workers[role] === w) delete workers[role];
+    port?.postMessage({ type: "error", error: e.message || "worker failed" });
+  };
   w.postMessage({ type: "warmup" });
   return (workers[role] = w);
 };

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   DEFAULTS, normalizeSettings, siteEnabled, shouldHide, categoryFrom, iou, nms, decodeYolox, decodeYunet, faceCrop,
-  fitRect, intersect, pad, Tracker,
+  fitRect, intersect, pad, Tracker, frameDiff, CUT_DIFF,
 } from "../lib/core.js";
 
 const near = (a, b, eps = 1e-6) => a.forEach((v, i) => assert.ok(Math.abs(v - b[i]) < eps, `${a} vs ${b}`));
@@ -107,15 +107,24 @@ test("Tracker matches, smooths, persists through a short dropout and expires", (
   assert.equal(t.tracks.length, 0);
 });
 
-test("Tracker hold keeps tracks alive while paused", () => {
+test("Tracker does not expire tracks between results", () => {
   const t = new Tracker();
   t.update([[0, 0, 0.1, 0.1]], 0);
-  t.hold(10_000);
-  t.expire(10_000);
-  assert.equal(t.tracks.length, 1);
+  assert.equal(t.tracks.length, 1, "no result for 10 s (pause, stall): the track is still there to cover");
+  t.update([[0.5, 0.5, 0.1, 0.1]], 10_000);
+  assert.equal(t.tracks.length, 1, "the next result expires it");
 });
 
-test("faces attach to the smallest containing track; categories are sticky", () => {
+test("coverBox spans the smoothed box and the latest detection", () => {
+  const t = new Tracker();
+  t.update([[0.2, 0.1, 0.3, 0.6]], 0);
+  t.update([[0.33, 0.1, 0.3, 0.6]], 100);
+  const tr = t.tracks[0];
+  near(tr.rect, [0.265, 0.1, 0.3, 0.6]);
+  near(Tracker.coverBox(tr), [0.265, 0.1, 0.365, 0.6]);
+});
+
+test("faces attach to the smallest containing track; hiding is fast, revealing needs agreement", () => {
   const t = new Tracker();
   t.update([[0, 0, 1, 1], [0.4, 0.1, 0.2, 0.6]], 0);
   const [big, small] = t.tracks;
@@ -123,17 +132,53 @@ test("faces attach to the smallest containing track; categories are sticky", () 
   assert.equal(small.face.box[0], 0.45);
   assert.equal(big.face, null);
 
+  // Hide women, strict: "woman" and "unknown" are hidden categories (needed 1), "man" is shown (needed 3).
   assert.equal(small.category, "unknown");
-  t.classified(small.id, "woman", 1, 0.9); // hidden category: one result is enough
+  t.classified(small.id, 0, "woman", 1, 0.9, 10);
   assert.equal(small.category, "woman");
-  assert.equal(small.pWoman, 0.9);
-  t.classified(small.id, "man", 2);
-  assert.equal(small.category, "woman", "one contrary result does not reveal");
-  t.classified(small.id, "unknown", 2); // low confidence breaks the streak
-  t.classified(small.id, "man", 2);
-  assert.equal(small.category, "woman");
-  t.classified(small.id, "man", 2);
+  assert.equal(small.verifiedAt, 10);
+  t.classified(small.id, 0, "man", 3, 0.1, 20);
+  t.classified(small.id, 0, "man", 3, 0.1, 30);
+  assert.equal(small.category, "woman", "two contrary results do not reveal");
+  t.classified(small.id, 0, "man", 3, 0.1, 40);
   assert.equal(small.category, "man");
-  t.classified(small.id, "woman", 1);
-  assert.equal(small.category, "woman", "back to hidden on one result");
+  t.classified(small.id, 0, "unknown", 1, 0.5, 50);
+  assert.equal(small.category, "unknown", "one uncertain result hides again in strict mode");
+});
+
+test("a scene cut forgets categories and drops replies for the old generation", () => {
+  const t = new Tracker();
+  t.update([[0.1, 0.1, 0.3, 0.6]], 0);
+  const tr = t.tracks[0];
+  for (let i = 0; i < 3; i++) t.classified(tr.id, 0, "man", 3, 0.05, i);
+  assert.equal(tr.category, "man");
+  t.cut();
+  assert.equal(tr.category, "unknown");
+  assert.equal(tr.gen, 1);
+  for (let i = 0; i < 3; i++) t.classified(tr.id, 0, "man", 3, 0.05, i); // replies cropped before the cut
+  assert.equal(tr.category, "unknown");
+  t.classified(tr.id, 1, "woman", 1, 0.95, 5);
+  assert.equal(tr.category, "woman");
+});
+
+test("frameDiff separates a cut from a near-identical frame", () => {
+  const a = new Uint8ClampedArray(32 * 32 * 4).fill(40);
+  const b = a.map((v, i) => (i % 4 === 3 ? 255 : v + 3));
+  const c = a.map((v, i) => (i % 4 === 3 ? 255 : 200));
+  assert.ok(frameDiff(a, b) < CUT_DIFF);
+  assert.ok(frameDiff(a, c) > CUT_DIFF);
+});
+
+test("people crossing lose their categories instead of swapping them", () => {
+  const t = new Tracker();
+  t.update([[0.2, 0.2, 0.2, 0.6], [0.4, 0.2, 0.2, 0.6]], 0);
+  const [a, b] = t.tracks;
+  t.classified(a.id, 0, "woman", 1, 0.9, 0);
+  for (let i = 0; i < 3; i++) t.classified(b.id, 0, "man", 3, 0.1, i);
+  t.update([[0.25, 0.2, 0.2, 0.6], [0.35, 0.2, 0.2, 0.6]], 100); // approaching, still unambiguous
+  assert.equal(a.category, "woman");
+  assert.equal(t.tracks.length, 2);
+  t.update([[0.29, 0.2, 0.2, 0.6], [0.31, 0.2, 0.2, 0.6]], 200); // overlapping: either box fits either track
+  assert.equal(a.category, "unknown");
+  assert.equal(b.category, "unknown");
 });

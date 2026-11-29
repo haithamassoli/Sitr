@@ -7,13 +7,19 @@ import {
 const FPS = 8;
 const SAMPLE_LONG_SIDE = 640;
 const MIN_W = 120, MIN_H = 68;
-const MIN_FACE_PX = 32; // smaller faces stay Unknown (Mac app rule)
-const STALL_MS = 1500; // a playing video with no detection for this long counts as unsure
+const MIN_FACE_SIDE = 32, MIN_BODY_HEIGHT = 40; // video pixels; smaller stays Unknown (Sources/SitrCore/Category.swift)
+const STALL_MS = 1200; // a playing video whose newest analysed frame is older than this counts as unsure
 // Re-classify often while unsure, and keep re-checking people who are shown: the ViT can flip on a profile or a
 // blurry frame, and showing someone is the costly mistake. Hidden people are re-checked rarely.
 const RECHECK_UNKNOWN_MS = 700, RECHECK_SHOWN_MS = 1500, RECHECK_HIDDEN_MS = 4000;
 const REVEAL_AFTER = 3; // consecutive confident results before a person is shown; hiding takes one
+const REVEAL_TTL_MS = 5000; // a shown person with no agreeing result for this long goes back to Unknown
+const ENGINE_IDLE_MS = 60000; // drop the engine (and its ~100 MB of models) after a minute without frames
 
+const EXT_ORIGIN = new URL(chrome.runtime.getURL("")).origin;
+// Debug readout on the overlay (data-sitr-blur) only in unpacked builds: store installs have an update_url, and
+// the page must not learn who was classified as what.
+const DEBUG = !("update_url" in chrome.runtime.getManifest());
 const top = location.ancestorOrigins?.length ? location.ancestorOrigins[location.ancestorOrigins.length - 1] : location.origin;
 const host = (() => { try { return new URL(top).hostname; } catch { return location.hostname; } })();
 let settings = normalizeSettings();
@@ -21,6 +27,7 @@ const on = () => siteEnabled(settings, host);
 
 // ---- engine (hidden extension iframe, one per frame that has a video) ----
 let engine = null;
+let lastSendAt = 0;
 const guards = new Map(); // id -> Guard
 
 function getEngine() {
@@ -32,11 +39,11 @@ function getEngine() {
   frame.setAttribute("aria-hidden", "true");
   frame.style.cssText = "position:fixed!important;width:0!important;height:0!important;border:0!important;opacity:0!important;pointer-events:none!important";
   const channel = new MessageChannel();
-  const e = { frame, port: channel.port1, connected: false };
-  frame.addEventListener("load", () => frame.contentWindow.postMessage("sitr-blur-connect", new URL(frame.src).origin, [channel.port2]), { once: true });
+  const e = { frame, port: channel.port1 };
+  // The target origin is pinned: if the page re-points the iframe, the port (and every frame after it) goes nowhere.
+  frame.addEventListener("load", () => frame.contentWindow.postMessage("sitr-blur-connect", EXT_ORIGIN, [channel.port2]), { once: true });
   e.port.onmessage = ({ data }) => {
     if (data.type === "connected") {
-      e.connected = true;
       e.port.postMessage({ type: "warmup", role: "detect" });
       if (settings.target !== "everyone") e.port.postMessage({ type: "warmup", role: "classify" });
       return;
@@ -48,23 +55,38 @@ function getEngine() {
   return (engine = e);
 }
 
-const send = (msg) => getEngine().port.postMessage(msg, [msg.pixels]);
+function dropEngine() {
+  if (!engine) return;
+  engine.port.close();
+  engine.frame.remove();
+  engine = null;
+}
+
+const send = (msg) => {
+  lastSendAt = performance.now();
+  getEngine().port.postMessage(msg, [msg.pixels]);
+};
 
 // Frames cross into the engine as plain RGBA buffers. Transferring a video-backed ImageBitmap to the extension
 // process hung the page's renderer in Chrome 152, so pixels are read here (a few ms at 640 px) and moved, not copied.
-const grabCanvas = new OffscreenCanvas(1, 1);
-const grabCtx = grabCanvas.getContext("2d", { willReadFrequently: true });
-function grab(v, [sx, sy, sw, sh], width, height) {
-  if (grabCanvas.width !== width || grabCanvas.height !== height) {
-    grabCanvas.width = width;
-    grabCanvas.height = height;
+let grabCtx = null;
+function grab(source, [sx, sy, sw, sh], width, height) {
+  grabCtx ??= new OffscreenCanvas(1, 1).getContext("2d", { willReadFrequently: true });
+  const c = grabCtx.canvas;
+  if (c.width !== width || c.height !== height) {
+    c.width = width;
+    c.height = height;
   }
-  grabCtx.drawImage(v, sx, sy, sw, sh, 0, 0, width, height);
-  return { pixels: grabCtx.getImageData(0, 0, width, height).data.buffer, width, height };
+  try {
+    grabCtx.drawImage(source, sx, sy, sw, sh, 0, 0, width, height);
+    return { pixels: grabCtx.getImageData(0, 0, width, height).data.buffer, width, height };
+  } catch (err) {
+    grabCtx = null; // a cross-origin frame taints the canvas for good; start the next read on a clean one
+    throw err;
+  }
 }
 
 // ---- per-video guard ----
-const probe = new OffscreenCanvas(2, 2).getContext("2d", { willReadFrequently: true });
 const tmp = new OffscreenCanvas(1, 1);
 const tmpCtx = tmp.getContext("2d");
 const base = new OffscreenCanvas(1, 1);
@@ -74,17 +96,22 @@ let nextId = 1;
 class Guard {
   id = nextId++;
   tracker = new Tracker();
-  seq = 0;
+  seq = 0; // playback generation: bumped on seek and source change
+  sid = 0; // sample id
+  inFlight = 0; // sid awaiting a reply, 0 when none
   inFlightSince = 0;
   lastSampleAt = 0;
   lastMediaTime = -1;
-  lastResultAt = 0;
+  lastResultAt = 0; // capture time of the newest analysed frame
+  resumedAt = 0; // last 'playing' event: resuming a paused, analysed frame is not a stall
   warm = false; // a detection has arrived since the last load/seek
+  inView = false;
   readable = null;
   readableSrc = null;
-  lastPaint = 0;
   frames = 0;
-  fit = "contain";
+  hadFrame = false; // has shown a decoded frame (so a readyState drop still has a picture on screen)
+  snap = null; // full-resolution copy of the frame sent with faces, so face crops match what YuNet saw
+  style = null; // cached computed style bits, refreshed on resize and every ~0.5 s
 
   constructor(video) {
     this.video = video;
@@ -93,13 +120,34 @@ class Guard {
     this.canvas.setAttribute("aria-hidden", "true");
     this.canvas.style.cssText = "position:absolute!important;pointer-events:none!important;margin:0!important;padding:0!important;border:0!important;display:none";
     this.ctx = this.canvas.getContext("2d");
-    this.reset = () => { this.tracker.clear(); this.seq++; this.inFlightSince = 0; this.warm = false; this.readable = null; };
+    this.reset = () => {
+      this.tracker.clear();
+      this.seq++;
+      this.warm = false;
+      this.readable = null;
+    };
     for (const ev of ["seeking", "emptied", "loadstart"]) video.addEventListener(ev, this.reset);
+    this.onPlaying = () => { this.resumedAt = performance.now(); };
+    video.addEventListener("playing", this.onPlaying);
+    // A picture-in-picture window shows the bare video, outside any overlay: leave PiP while hiding is on.
+    this.onPip = () => { if (on()) document.exitPictureInPicture().catch(() => {}); };
+    video.addEventListener("enterpictureinpicture", this.onPip);
+    this.observer = new IntersectionObserver(([e]) => { this.inView = e.isIntersecting; });
+    this.observer.observe(video);
   }
 
   destroy() {
     for (const ev of ["seeking", "emptied", "loadstart"]) this.video.removeEventListener(ev, this.reset);
+    this.video.removeEventListener("playing", this.onPlaying);
+    this.video.removeEventListener("enterpictureinpicture", this.onPip);
+    this.observer.disconnect();
+    this.dropSnap();
     this.canvas.remove();
+  }
+
+  dropSnap() {
+    this.snap?.bitmap.then((b) => b.close(), () => {});
+    this.snap = null;
   }
 
   checkReadable() {
@@ -108,6 +156,8 @@ class Guard {
     if (this.readable !== null && this.readableSrc === v.currentSrc) return this.readable;
     this.readableSrc = v.currentSrc;
     try {
+      // A fresh canvas each time: once a cross-origin frame taints one, every later read from it fails.
+      const probe = new OffscreenCanvas(2, 2).getContext("2d", { willReadFrequently: true });
       probe.drawImage(v, 0, 0, 2, 2);
       probe.getImageData(0, 0, 1, 1);
       this.readable = true;
@@ -119,7 +169,12 @@ class Guard {
 
   sample(now) {
     const v = this.video;
-    if (this.inFlightSince && now - this.inFlightSince < 4000) return;
+    if (this.inFlight) {
+      if (now - this.inFlightSince < 4000) return;
+      // No reply for 4 s: the engine iframe or a worker is gone. Start a fresh one; fail-closed covers meanwhile.
+      this.inFlight = 0;
+      dropEngine();
+    }
     if (now - this.lastSampleAt < 1000 / FPS || v.readyState < 2 || !v.videoWidth) return;
     // Paused on a frame already analysed: re-sample at 1 Hz only while someone is still unclassified.
     if (v.paused && v.currentTime === this.lastMediaTime && this.warm &&
@@ -128,97 +183,134 @@ class Guard {
     this.lastMediaTime = v.currentTime;
     if (!this.checkReadable()) return;
     const k = Math.min(1, SAMPLE_LONG_SIDE / Math.max(v.videoWidth, v.videoHeight));
-    this.inFlightSince = now;
-    const seq = this.seq;
+    const sid = ++this.sid;
     try {
       const frame = grab(v, [0, 0, v.videoWidth, v.videoHeight], Math.round(v.videoWidth * k), Math.round(v.videoHeight * k));
       const faces = settings.target !== "everyone" && (this.frames++ % 4 === 0 || this.tracker.tracks.some((t) => t.category === "unknown"));
-      send({ type: "detect", id: this.id, seq, faces, ...frame });
+      if (faces) {
+        this.dropSnap();
+        this.snap = { sid, bitmap: createImageBitmap(v) }; // same frame as `frame`: both are taken in this task
+      }
+      send({ type: "detect", id: this.id, seq: this.seq, sid, at: now, faces, ...frame });
+      this.inFlight = sid;
+      this.inFlightSince = now;
     } catch {
-      this.inFlightSince = 0;
+      this.readable = null; // re-probe: the source may have turned cross-origin
     }
   }
 
   onEngine(msg) {
     const now = performance.now();
     if (msg.type === "detected") {
-      this.inFlightSince = 0;
+      if (msg.sid === this.inFlight) this.inFlight = 0;
       if (msg.seq !== this.seq) return; // frame from before a seek or source change
+      if (msg.at < this.lastResultAt) return; // an older frame than one already applied
+      if (msg.cut) this.tracker.cut();
       this.tracker.update(msg.persons.map((p) => p.box), now);
       if (msg.faces) this.tracker.assignFaces(msg.faces.map((f) => f.box), now);
       this.warm = true;
-      this.lastResultAt = now;
-      this.classify(now);
-      this.canvas.dataset.sitrBlur = JSON.stringify({
-        ms: Math.round(msg.ms), people: this.tracker.tracks.length, faces: msg.faces?.length ?? null,
-        tracks: this.tracker.tracks.map((t) => ({ id: t.id, category: t.category, p: t.pWoman == null ? null : +t.pWoman.toFixed(2), hidden: shouldHide(t.category, settings) })),
-      });
+      this.lastResultAt = msg.at;
+      for (const t of this.tracker.tracks) {
+        if (t.category !== "unknown" && !shouldHide(t.category, settings) && now - t.verifiedAt > REVEAL_TTL_MS) {
+          Object.assign(t, { category: "unknown", contrary: null, contraryHits: 0 });
+        }
+      }
+      if (msg.faces && this.snap?.sid === msg.sid) this.classify(now, this.snap.bitmap);
+      if (DEBUG) this.debug(msg);
     } else if (msg.type === "classified") {
       const category = categoryFrom(msg.pWoman);
-      this.tracker.classified(msg.trackId, category, shouldHide(category, settings) ? 1 : REVEAL_AFTER, msg.pWoman);
+      this.tracker.classified(msg.trackId, msg.gen, category, shouldHide(category, settings) ? 1 : REVEAL_AFTER, msg.pWoman, now);
     } else if (msg.type === "error") {
-      if (msg.trackId != null) this.tracker.classified(msg.trackId, "unknown", 1);
-      else if (msg.seq === this.seq || msg.seq == null) this.inFlightSince = 0;
+      if (msg.trackId != null) {
+        const t = this.tracker.get(msg.trackId);
+        if (t) t.pending = false;
+      } else if (msg.sid === this.inFlight) {
+        this.inFlight = 0;
+      }
     }
   }
 
-  classify(now) {
+  async classify(now, snapshot) {
     if (settings.target === "everyone") return;
-    const v = this.video, vw = v.videoWidth, vh = v.videoHeight;
+    const vw = this.video.videoWidth, vh = this.video.videoHeight;
     const due = this.tracker.tracks
       .filter((t) => t.face?.at === now && !t.pending && now - t.classifiedAt > recheckMs(t))
-      .filter((t) => Math.max(t.face.box[2] * vw, t.face.box[3] * vh) >= MIN_FACE_PX)
+      .filter((t) => Math.min(t.face.box[2] * vw, t.face.box[3] * vh) >= MIN_FACE_SIDE && t.rect[3] * vh >= MIN_BODY_HEIGHT)
       .sort((a, b) => b.face.box[2] * b.face.box[3] - a.face.box[2] * a.face.box[3])
       .slice(0, 3);
+    if (!due.length) return;
     for (const t of due) {
-      const f = t.face.box;
       t.pending = true;
       t.classifiedAt = now;
+    }
+    let bitmap;
+    try {
+      bitmap = await snapshot;
+    } catch {
+      for (const t of due) t.pending = false;
+      return;
+    }
+    const bw = bitmap.width, bh = bitmap.height;
+    for (const t of due) {
+      const f = t.face.box;
       try {
-        send({ type: "classify", id: this.id, trackId: t.id, ...grab(v, faceCrop([f[0] * vw, f[1] * vh, f[2] * vw, f[3] * vh], vw, vh), 224, 224) });
+        send({ type: "classify", id: this.id, trackId: t.id, gen: t.gen, ...grab(bitmap, faceCrop([f[0] * bw, f[1] * bh, f[2] * bw, f[3] * bh], bw, bh), 224, 224) });
       } catch {
         t.pending = false;
       }
     }
   }
 
+  debug(msg) {
+    this.canvas.dataset.sitrBlur = JSON.stringify({
+      ms: Math.round(msg.ms), cut: msg.cut, people: this.tracker.tracks.length, faces: msg.faces?.length ?? null,
+      tracks: this.tracker.tracks.map((t) => ({ id: t.id, category: t.category, p: t.pWoman == null ? null : +t.pWoman.toFixed(2), hidden: shouldHide(t.category, settings) })),
+    });
+  }
+
   visible() {
     const v = this.video;
-    return v.isConnected && v.offsetWidth >= MIN_W && v.offsetHeight >= MIN_H && (v.offsetParent !== null || document.fullscreenElement?.contains(v));
+    return v.isConnected && this.inView && v.offsetWidth >= MIN_W && v.offsetHeight >= MIN_H && v.checkVisibility();
   }
 
   frame(now) {
     const v = this.video, c = this.canvas;
-    const dt = now - (this.lastPaint || now);
-    this.lastPaint = now;
     if (!on() || !this.visible()) {
       c.style.display = "none";
       return;
     }
-    if (v.paused) this.tracker.hold(dt);
-    else this.tracker.expire(now);
     this.sample(now);
 
     if (c.previousElementSibling !== v) v.after(c);
     const w = v.offsetWidth, h = v.offsetHeight;
-    if (c.width !== w || c.height !== h) {
-      c.width = w;
-      c.height = h;
+    if (c.width !== w || c.height !== h || !this.style || now - this.style.at > 500) {
       const cs = getComputedStyle(v);
-      this.fit = cs.objectFit || "contain";
-      c.style.zIndex = cs.zIndex === "auto" ? "" : cs.zIndex;
+      this.style = { at: now, fit: cs.objectFit || "contain", fixed: cs.position === "fixed", z: cs.zIndex === "auto" ? "" : cs.zIndex };
     }
-    const s = c.style;
-    if (s.left !== `${v.offsetLeft}px`) s.left = `${v.offsetLeft}px`;
-    if (s.top !== `${v.offsetTop}px`) s.top = `${v.offsetTop}px`;
-    if (s.width !== `${w}px`) { s.width = `${w}px`; s.height = `${h}px`; }
-    s.display = "";
+    if (c.width !== w) c.width = w;
+    if (c.height !== h) c.height = h;
+    // A fixed video has no offsetParent: place the overlay in the viewport instead.
+    const r = this.style.fixed ? v.getBoundingClientRect() : null;
+    const css = {
+      position: this.style.fixed ? "fixed" : "absolute",
+      left: `${r ? r.left : v.offsetLeft}px`, top: `${r ? r.top : v.offsetTop}px`,
+      width: `${w}px`, height: `${h}px`, zIndex: this.style.z, display: "",
+    };
+    for (const k in css) if (c.style[k] !== css[k]) c.style.setProperty(k.replace(/[A-Z]/g, (m) => `-${m.toLowerCase()}`), css[k], "important");
 
     const ctx = this.ctx;
     ctx.clearRect(0, 0, w, h);
-    if (!v.videoWidth || v.readyState < 2) return;
-    const fr = fitRect(v.videoWidth, v.videoHeight, w, h, this.fit);
-    const unsure = this.readable === false || !this.warm || (!v.paused && now - this.lastResultAt > STALL_MS);
+    const unsure = this.readable === false || !this.warm || (!v.paused && now - Math.max(this.lastResultAt, this.resumedAt) > STALL_MS);
+    if (!v.videoWidth || v.readyState < 2) {
+      // Seek, ad break or new source: Chrome keeps showing the last frame, which can't be drawn from. Cover it solid.
+      if (this.hadFrame && unsure && settings.failClosed) {
+        ctx.fillStyle = settings.color;
+        ctx.fillRect(0, 0, w, h);
+      }
+      return;
+    }
+    this.hadFrame = true;
+    const fr = fitRect(v.videoWidth, v.videoHeight, w, h, this.style.fit);
     const hidden = this.tracker.tracks.filter((t) => shouldHide(t.category, settings));
     if ((unsure && settings.failClosed) || (settings.shape === "frame" && hidden.length)) {
       cover(ctx, v, fr, fr, "rect");
@@ -226,8 +318,8 @@ class Guard {
     }
     if (this.readable === false) return;
     for (const t of hidden) {
-      const r = pad(t.rect, settings.padding);
-      cover(ctx, v, fr, [fr[0] + r[0] * fr[2], fr[1] + r[1] * fr[3], r[2] * fr[2], r[3] * fr[3]], settings.shape);
+      const b = pad(Tracker.coverBox(t), settings.padding);
+      cover(ctx, v, fr, [fr[0] + b[0] * fr[2], fr[1] + b[1] * fr[3], b[2] * fr[2], b[3] * fr[3]], settings.shape);
     }
   }
 }
@@ -286,8 +378,16 @@ function recheckMs(t) {
 const byVideo = new Map(); // video -> Guard
 let raf = 0;
 
+// Videos in the document and in open shadow roots.
+// ponytail: walks every element once a second; cache shadow hosts if this shows up in a profile on huge pages.
+function videos(root = document, out = []) {
+  out.push(...root.querySelectorAll("video"));
+  for (const el of root.querySelectorAll("*")) if (el.shadowRoot) videos(el.shadowRoot, out);
+  return out;
+}
+
 function scan() {
-  for (const v of document.querySelectorAll("video")) {
+  for (const v of videos()) {
     if (!byVideo.has(v)) {
       const g = new Guard(v);
       byVideo.set(v, g);
@@ -301,6 +401,7 @@ function scan() {
       guards.delete(g.id);
     }
   }
+  if (performance.now() - lastSendAt > ENGINE_IDLE_MS) dropEngine();
   if (byVideo.size && !raf) raf = requestAnimationFrame(loop);
 }
 

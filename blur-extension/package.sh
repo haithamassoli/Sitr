@@ -8,7 +8,7 @@ mkdir -p ../build
 archive="../build/sitr-blur-extension-$version.zip"
 rm -f "$archive"
 zip -q -r "$archive" manifest.json background.js content.js blur.js engine.html engine.js worker.js popup.html popup.js \
-  lib icons licenses vendor models -x '*.DS_Store' 'vendor/ort/.sha256'
+  lib icons licenses vendor models -x '*.DS_Store'
 python3 - "$archive" <<'PY'
 import json, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as z:
