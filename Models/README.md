@@ -49,3 +49,13 @@ swift run sitr-spike classifier --crop <in.jpg> <out.jpg>            # one face 
 ```
 Face crop rule (shared with M2-T07): largest Vision face box, square of 1.4x its longer side around the centre, clamped to
 the image; eval images must contain exactly one Vision face or they are skipped and counted.
+
+## Browser extension classifier (`browser/`)
+`blur-extension/models/classifier.onnx` is trained here; results and the model choice are in `blur-extension/README.md`.
+```
+Models/venv/bin/python Models/browser/prep.py          # FairFace 1.25 -> YuNet crops (as the extension cuts them) + ViT teacher scores
+Models/venv/bin/python Models/browser/arch_export.py   # untrained candidates -> ONNX, for WASM timing only
+Models/venv/bin/python Models/browser/train.py --arch mobilenetv3_large_100.ra_in1k --size 128 --epochs 8 --name mnv3l128
+Models/venv/bin/python Models/browser/eval.py Models/work/browser/mnv3l128.onnx blur-extension/models/classifier.onnx
+```
+Needs `onnx onnxruntime onnxscript opencv-python-headless pyarrow` in the venv besides the packages above.

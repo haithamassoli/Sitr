@@ -1,0 +1,11 @@
+{
+  "name": "sitr-blur-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Sitr Blur browser extension",
+  "scripts": {
+    "fetch": "./fetch-assets.sh",
+    "test": "node --test tests/*.test.js"
+  }
+}
